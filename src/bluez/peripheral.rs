@@ -10,6 +10,7 @@ use futures::stream::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serde")]
 use serde_cr as serde;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display, Formatter};
 use std::pin::Pin;
@@ -220,16 +221,28 @@ impl api::Peripheral for Peripheral {
                     }),
             )
             .await;
-            services_internal.insert(
-                service.uuid,
-                ServiceInternal {
-                    info: service,
-                    characteristics: characteristics
-                        .into_iter()
-                        .map(|characteristic| (characteristic.info.uuid, characteristic))
-                        .collect(),
-                },
-            );
+            // A device may expose several services with the same UUID.
+            // Inserting by UUID would keep only the one BlueZ listed last and
+            // lose the characteristics of the others, so merge them under the
+            // one UUID instead. The first characteristic of each UUID wins, as
+            // it does within a single service.
+            let characteristics = characteristics
+                .into_iter()
+                .map(|characteristic| (characteristic.info.uuid, characteristic));
+            match services_internal.entry(service.uuid) {
+                Entry::Occupied(mut same_uuid) => {
+                    let merged: &mut ServiceInternal = same_uuid.get_mut();
+                    for (uuid, characteristic) in characteristics {
+                        merged.characteristics.entry(uuid).or_insert(characteristic);
+                    }
+                }
+                Entry::Vacant(first) => {
+                    first.insert(ServiceInternal {
+                        info: service,
+                        characteristics: characteristics.collect(),
+                    });
+                }
+            }
         }
         *(self.services.lock().map_err(Into::<Error>::into)?) = services_internal;
         Ok(())

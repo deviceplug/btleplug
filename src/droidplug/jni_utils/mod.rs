@@ -132,12 +132,21 @@ pub(crate) mod test_utils {
             use jni::InitArgsBuilder;
             use std::{env, path::PathBuf};
 
-            let mut jni_utils_jar = PathBuf::from(env::current_exe().unwrap());
-            jni_utils_jar.pop();
-            jni_utils_jar.pop();
-            jni_utils_jar.push("java");
-            jni_utils_jar.push("libs");
-            jni_utils_jar.push("btleplug-jni.jar");
+            // `scripts/run-jni-tests.sh` puts the jar in `<profile>/java/libs`.
+            // How far below `<profile>` Cargo puts the test binary depends on
+            // its version (`deps/`, or `build/<package>/<hash>/out/`), so look
+            // upward from the binary rather than count directories.
+            let test_binary = env::current_exe().unwrap();
+            let jar_in_profile_dir: PathBuf =
+                ["java", "libs", "btleplug-jni.jar"].iter().collect();
+            let jni_utils_jar = test_binary
+                .ancestors()
+                .map(|dir| dir.join(&jar_in_profile_dir))
+                .find(|jar| jar.is_file())
+                .expect(
+                    "btleplug-jni.jar not found above the test binary; \
+                     run scripts/run-jni-tests.sh to build it",
+                );
 
             let classpath = format!("-Djava.class.path={}", jni_utils_jar.to_str().unwrap());
             let jvm_args = InitArgsBuilder::new().option(&classpath).build().unwrap();

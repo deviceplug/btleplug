@@ -12,6 +12,7 @@ unsafe extern "C" {
         label: *const c_char,
         attr: dispatch_queue_attr_t,
     ) -> dispatch_queue_t;
+    pub fn dispatch_release(object: *mut dispatch_object_s);
 }
 
 // TODO: Do we need to link to AppKit here?

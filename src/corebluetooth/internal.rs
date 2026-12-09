@@ -869,11 +869,14 @@ impl CoreBluetoothInternal {
         let label = CString::new("CBqueue").unwrap();
         let queue =
             unsafe { ffi::dispatch_queue_create(label.as_ptr(), ffi::DISPATCH_QUEUE_SERIAL) };
-        let queue: *mut AnyObject = queue.cast();
 
         let manager = unsafe {
-            msg_send![CBCentralManager::alloc(), initWithDelegate: &*delegate, queue: queue]
+            let queue_object: *mut AnyObject = queue.cast();
+            msg_send![CBCentralManager::alloc(), initWithDelegate: &*delegate, queue: queue_object]
         };
+        // CBCentralManager retains the callback queue for its lifetime, so drop
+        // the +1 reference returned by dispatch_queue_create().
+        unsafe { ffi::dispatch_release(queue) };
 
         Self {
             manager,

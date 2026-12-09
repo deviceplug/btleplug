@@ -819,6 +819,10 @@ pub enum CoreBluetoothMessage {
     ClearPeripherals {
         future: CoreBluetoothReplyStateShared,
     },
+    ForgetPeripherals {
+        uuids: Vec<Uuid>,
+        future: CoreBluetoothReplyStateShared,
+    },
 }
 
 #[derive(Debug)]
@@ -849,10 +853,17 @@ pub enum CoreBluetoothEvent {
         local_name: Option<String>,
         advertisement_name: Option<String>,
     },
+    DeviceSeen {
+        uuid: Uuid,
+    },
     DeviceDisconnected {
         uuid: Uuid,
     },
     PeripheralsCleared {
+        future: CoreBluetoothReplyStateShared,
+    },
+    PeripheralsForgotten {
+        forgotten: Vec<Uuid>,
         future: CoreBluetoothReplyStateShared,
     },
 }
@@ -890,6 +901,20 @@ impl CoreBluetoothInternal {
         let mut s = self.event_sender.clone();
         if let Err(e) = s.send(event).await {
             error!("Error dispatching event: {:?}", e);
+        }
+    }
+
+    async fn dispatch_reply_event(
+        &self,
+        event: CoreBluetoothEvent,
+        future: CoreBluetoothReplyStateShared,
+    ) {
+        let mut s = self.event_sender.clone();
+        if let Err(err) = s.send(event).await {
+            error!("Error dispatching event: {err:?}");
+            future.lock().unwrap().set_reply(CoreBluetoothReply::Err(
+                "Adapter event loop is gone".to_string(),
+            ));
         }
     }
 
@@ -1018,15 +1043,16 @@ impl CoreBluetoothInternal {
                 event_receiver,
             })
             .await;
-        } else {
-            if local_name.is_some() || advertisement_name.is_some() {
-                self.dispatch_event(CoreBluetoothEvent::DeviceUpdated {
-                    uuid,
-                    local_name,
-                    advertisement_name,
-                })
+        } else if local_name.is_none() && advertisement_name.is_none() {
+            self.dispatch_event(CoreBluetoothEvent::DeviceSeen { uuid })
                 .await;
-            }
+        } else {
+            self.dispatch_event(CoreBluetoothEvent::DeviceUpdated {
+                uuid,
+                local_name,
+                advertisement_name,
+            })
+            .await;
         }
     }
 
@@ -1329,6 +1355,24 @@ impl CoreBluetoothInternal {
                 .unwrap()
                 .set_reply(CoreBluetoothReply::State(CBPeripheralState::Disconnected));
         }
+    }
+
+    /// Forgets the given peripherals unless they are connected, connecting or disconnecting.
+    /// Returns the forgotten ones.
+    fn forget_peripherals(&mut self, uuids: Vec<Uuid>) -> Vec<Uuid> {
+        let mut forgotten = Vec::with_capacity(uuids.len());
+        for uuid in uuids {
+            if let Some(p) = self.peripherals.get(&uuid)
+                && unsafe { p.peripheral.state() } != CBPeripheralState::Disconnected
+            {
+                continue;
+            }
+            if let Some(mut p) = self.peripherals.remove(&uuid) {
+                p.drain_pending_operations("Peripheral no longer available");
+            }
+            forgotten.push(uuid);
+        }
+        forgotten
     }
 
     fn write_value(
@@ -1753,11 +1797,11 @@ impl CoreBluetoothInternal {
                 event_receiver,
             });
         }
-        self.dispatch_event(CoreBluetoothEvent::RetrievedPeripherals {
+        let event = CoreBluetoothEvent::RetrievedPeripherals {
             peripherals,
-            future,
-        })
-        .await;
+            future: future.clone(),
+        };
+        self.dispatch_reply_event(event, future).await;
     }
 
     async fn wait_for_message(&mut self) {
@@ -1922,8 +1966,18 @@ impl CoreBluetoothInternal {
                             p.drain_pending_operations("Peripheral cleared");
                         }
                         self.peripherals.clear();
-                        self.dispatch_event(CoreBluetoothEvent::PeripheralsCleared { future })
-                            .await;
+                        let event = CoreBluetoothEvent::PeripheralsCleared {
+                            future: future.clone(),
+                        };
+                        self.dispatch_reply_event(event, future).await;
+                    }
+                    CoreBluetoothMessage::ForgetPeripherals { uuids, future } => {
+                        let forgotten = self.forget_peripherals(uuids);
+                        let event = CoreBluetoothEvent::PeripheralsForgotten {
+                            forgotten,
+                            future: future.clone(),
+                        };
+                        self.dispatch_reply_event(event, future).await;
                     }
                 };
             }

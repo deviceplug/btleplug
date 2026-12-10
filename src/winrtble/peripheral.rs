@@ -37,6 +37,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
     pin::Pin,
+    str::FromStr,
     sync::atomic::{AtomicBool, AtomicU16, Ordering},
     sync::{Arc, RwLock},
 };
@@ -59,6 +60,10 @@ pub struct PeripheralId(BDAddr);
 impl PeripheralId {
     pub(crate) fn address(&self) -> BDAddr {
         self.0
+    }
+
+    pub fn from_string(id: &str) -> Result<Self> {
+        Ok(PeripheralId(BDAddr::from_str(id)?))
     }
 }
 

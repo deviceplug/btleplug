@@ -675,6 +675,12 @@ impl From<Uuid> for PeripheralId {
     }
 }
 
+impl PeripheralId {
+    pub fn from_string(id: &str) -> Result<Self> {
+        Ok(PeripheralId::from(Uuid::parse_str(id)?))
+    }
+}
+
 impl From<SendError> for Error {
     fn from(_: SendError) -> Self {
         Error::Other("Channel closed".to_string().into())

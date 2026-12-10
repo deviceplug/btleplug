@@ -361,6 +361,12 @@ impl From<DeviceId> for PeripheralId {
     }
 }
 
+impl PeripheralId {
+    pub fn from_string(id: &str) -> Result<Self> {
+        Ok(PeripheralId(id.parse::<DeviceId>()?))
+    }
+}
+
 impl From<bluez_async::AddressType> for AddressType {
     fn from(address_type: bluez_async::AddressType) -> Self {
         match address_type {

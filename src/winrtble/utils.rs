@@ -51,32 +51,6 @@ pub fn to_descriptor_value(
     }
 }
 
-#[cfg(test)]
-mod notification_mode_tests {
-    use super::*;
-    #[test]
-    fn prefer_notifications_when_both_modes_are_advertised() {
-        let notify = GattCharacteristicProperties::Notify;
-        let indicate = GattCharacteristicProperties::Indicate;
-        assert_eq!(
-            to_descriptor_value(notify | indicate),
-            GattClientCharacteristicConfigurationDescriptorValue::Notify
-        );
-        assert_eq!(
-            to_descriptor_value(notify),
-            GattClientCharacteristicConfigurationDescriptorValue::Notify
-        );
-        assert_eq!(
-            to_descriptor_value(indicate),
-            GattClientCharacteristicConfigurationDescriptorValue::Indicate
-        );
-        assert_eq!(
-            to_descriptor_value(GattCharacteristicProperties::None),
-            GattClientCharacteristicConfigurationDescriptorValue::None
-        );
-    }
-}
-
 pub fn to_uuid(uuid: &GUID) -> Uuid {
     let guid_s = format!("{:?}", uuid);
     Uuid::from_str(&guid_s).unwrap()
@@ -155,5 +129,27 @@ mod tests {
 
         let uuid_expected = Uuid::from_str(uuid_str).unwrap();
         assert_eq!(uuid_converted, uuid_expected);
+    }
+
+    #[test]
+    fn prefer_notifications_when_both_modes_are_advertised() {
+        let notify = GattCharacteristicProperties::Notify;
+        let indicate = GattCharacteristicProperties::Indicate;
+        assert_eq!(
+            to_descriptor_value(notify | indicate),
+            GattClientCharacteristicConfigurationDescriptorValue::Notify
+        );
+        assert_eq!(
+            to_descriptor_value(notify),
+            GattClientCharacteristicConfigurationDescriptorValue::Notify
+        );
+        assert_eq!(
+            to_descriptor_value(indicate),
+            GattClientCharacteristicConfigurationDescriptorValue::Indicate
+        );
+        assert_eq!(
+            to_descriptor_value(GattCharacteristicProperties::None),
+            GattClientCharacteristicConfigurationDescriptorValue::None
+        );
     }
 }

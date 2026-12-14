@@ -31,6 +31,7 @@ use std::{
     collections::BTreeSet,
     fmt::{self, Debug, Display, Formatter},
     pin::Pin,
+    str::FromStr,
     sync::atomic::{AtomicU16, Ordering},
     sync::{Arc, Mutex},
 };
@@ -45,6 +46,12 @@ pub struct PeripheralId(pub(super) BDAddr);
 impl Display for PeripheralId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         Display::fmt(&self.0, f)
+    }
+}
+
+impl PeripheralId {
+    pub fn from_string(id: &str) -> Result<Self> {
+        Ok(PeripheralId(BDAddr::from_str(id)?))
     }
 }
 

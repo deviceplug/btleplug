@@ -1,3 +1,42 @@
+# 0.13.6 (2026-12-13)
+
+## Bugfixes
+
+- Fix Android (`droidplug`) leaking `BluetoothGatt` client registrations when a
+  peripheral disconnects unexpectedly with no command in flight. Repeated drops
+  and reconnects could exhaust Android's ~30-slot GATT client table, causing
+  status 133 errors and broken scans until app restart. (#502)
+- Fix CoreBluetooth (macOS/iOS) leaking a background thread and
+  `CBCentralManager` for every `Manager::adapters()` call. The CoreBluetooth
+  thread now exits once the `Adapter`, any handed-out `Peripheral`s, and their
+  event/notification streams have been dropped. (#508, fixes #500)
+- Fix CoreBluetooth leaking its `CBqueue` libdispatch queue for the life of the
+  process by releasing our reference after `CBCentralManager` retains it. (#513)
+- Fix CoreBluetooth `retrieve_peripherals()` and `clear_peripherals()` hanging
+  indefinitely if the adapter event-loop task has exited; reply futures now
+  complete with an error. (#514)
+- Demote CoreBluetooth's normal peripheral event-loop teardown log message from
+  `info` to `trace`. (#516)
+- Fix BlueZ `discover_services()` dropping earlier services when a peripheral
+  exposes multiple GATT services sharing the same UUID by merging their
+  characteristics instead of overwriting the map entry. (#511)
+- Fix Windows (`winrtble`) `request_connection_parameters()` having no lasting
+  effect by retaining the `BluetoothLEPreferredConnectionParametersRequest` for
+  the lifetime of the connection (and closing replaced requests and on drop).
+  (#505)
+- Fix Windows (`winrtble`) `discover_services()` silently returning an empty or
+  stale service list on non-`Success` `GattCommunicationStatus` instead of
+  propagating the error. (#505)
+- Fix Windows (`winrtble`) characteristic subscriptions preferring `Indicate`
+  over `Notify` when a characteristic advertises both; `Notify` is now
+  preferred, matching CoreBluetooth and BlueZ. (#505)
+- Fix Windows (`winrtble`) characteristic discovery failing with `AccessDenied`
+  on services that require being opened first by calling
+  `OpenAsync(SharedReadAndWrite)` (with a timeout) before discovering
+  characteristics. (#507)
+- Fix `droidplug` host JNI tests failing to locate `btleplug-jni.jar` under
+  Cargo 1.100+'s test binary directory layout. (#512)
+
 # 0.13.5 (2026-10-10)
 
 ## Bugfixes

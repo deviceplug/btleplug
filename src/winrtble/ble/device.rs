@@ -135,9 +135,10 @@ impl BLEDevice {
         // opened. Opening shared doesn't stop other apps using the service, and if it fails
         // discovery is still tried as before.
         match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
-            Ok(op) => match op.await {
-                Ok(status) => trace!("service open status {:?}", status),
-                Err(e) => debug!("service open failed {:?}", e),
+            Ok(op) => match timeout(GATT_CACHE_TIMEOUT, op.into_future()).await {
+                Ok(Ok(status)) => trace!("service open status {:?}", status),
+                Ok(Err(e)) => debug!("service open failed {:?}", e),
+                Err(_) => warn!("service open timed out, continuing with characteristic discovery"),
             },
             Err(e) => debug!("service open failed {:?}", e),
         }

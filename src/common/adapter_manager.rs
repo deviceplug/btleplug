@@ -118,6 +118,7 @@ mod tests {
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
     #[derive(Clone, Debug)]
     struct TestPeripheral {
@@ -309,7 +310,9 @@ mod tests {
 
     #[tokio::test]
     async fn event_stream_recovers_after_capacity_overflow() {
+        const { assert!(EVENTS_CHANNEL_CAPACITY.is_power_of_two()) };
         const OVERFLOW: usize = 32;
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
         let manager = AdapterManager::<TestPeripheral>::default();
         let mut stream = manager.event_stream();
 
@@ -318,8 +321,12 @@ mod tests {
         }
 
         let mut retained = Vec::with_capacity(EVENTS_CHANNEL_CAPACITY);
-        for _ in 0..EVENTS_CHANNEL_CAPACITY {
-            retained.push(stream.next().await.expect("expected retained event"));
+        for offset in 0..EVENTS_CHANNEL_CAPACITY {
+            let event = tokio::time::timeout(DRAIN_TIMEOUT, stream.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for retained event {offset}"))
+                .unwrap_or_else(|| panic!("stream ended early at retained event {offset}"));
+            retained.push(event);
         }
 
         for (offset, event) in retained.into_iter().enumerate() {

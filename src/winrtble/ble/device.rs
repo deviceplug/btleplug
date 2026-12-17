@@ -13,9 +13,9 @@
 
 use std::time::Duration;
 
+use crate::common::pending_query::wait_for_query;
 use crate::{Error, Result, api::BDAddr, winrtble::utils};
 use log::{debug, trace, warn};
-use tokio::time::timeout;
 use windows::{
     Devices::Bluetooth::{
         BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
@@ -28,9 +28,24 @@ use windows::{
     Foundation::TypedEventHandler,
 };
 
-/// Timeout for uncached GATT operations before falling back to cached mode.
+/// Per-operation timeout for service opening and both discovery attempts.
 /// Some Windows BLE drivers hang indefinitely on uncached requests (see #325).
 const GATT_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_for_gatt<T: windows::core::RuntimeType + 'static>(
+    operation: windows_future::IAsyncOperation<T>,
+) -> std::result::Result<windows::core::Result<T>, tokio::time::error::Elapsed> {
+    wait_for_query(
+        GATT_CACHE_TIMEOUT,
+        operation.clone().into_future(),
+        move || {
+            if let Err(error) = operation.Cancel() {
+                debug!("Failed to cancel GATT query: {error:?}");
+            }
+        },
+    )
+    .await
+}
 
 pub type ConnectedEventHandler = Box<dyn Fn(bool) + Send>;
 pub type MaxPduSizeChangedEventHandler = Box<dyn Fn(u16) + Send>;
@@ -135,27 +150,26 @@ impl BLEDevice {
         // opened. Opening shared doesn't stop other apps using the service, and if it fails
         // discovery is still tried as before.
         match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
-            Ok(op) => match timeout(GATT_CACHE_TIMEOUT, op.into_future()).await {
+            Ok(op) => match wait_for_gatt(op).await {
                 Ok(Ok(status)) => trace!("service open status {:?}", status),
                 Ok(Err(e)) => debug!("service open failed {:?}", e),
                 Err(_) => warn!("service open timed out, continuing with characteristic discovery"),
             },
             Err(e) => debug!("service open failed {:?}", e),
         }
-        let async_result = match timeout(
-            GATT_CACHE_TIMEOUT,
-            service
-                .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?
-                .into_future(),
+        let async_result = match wait_for_gatt(
+            service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?,
         )
         .await
         {
             Ok(result) => result?,
             Err(_) => {
                 warn!("Uncached characteristic discovery timed out, falling back to cached mode");
-                service
-                    .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Cached)?
-                    .await?
+                wait_for_gatt(
+                    service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
+                )
+                .await
+                .map_err(|_| Error::TimedOut(GATT_CACHE_TIMEOUT))??
             }
         };
 
@@ -185,20 +199,19 @@ impl BLEDevice {
     pub async fn get_characteristic_descriptors(
         characteristic: &GattCharacteristic,
     ) -> Result<Vec<GattDescriptor>> {
-        let async_result = match timeout(
-            GATT_CACHE_TIMEOUT,
-            characteristic
-                .GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Uncached)?
-                .into_future(),
+        let async_result = match wait_for_gatt(
+            characteristic.GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Uncached)?,
         )
         .await
         {
             Ok(result) => result?,
             Err(_) => {
                 warn!("Uncached descriptor discovery timed out, falling back to cached mode");
-                characteristic
-                    .GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Cached)?
-                    .await?
+                wait_for_gatt(
+                    characteristic.GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Cached)?,
+                )
+                .await
+                .map_err(|_| Error::TimedOut(GATT_CACHE_TIMEOUT))??
             }
         };
         let status = async_result.Status();

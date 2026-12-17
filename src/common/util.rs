@@ -33,6 +33,7 @@ pub fn notifications_stream_from_broadcast_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::sync::broadcast;
     use uuid::Uuid;
 
@@ -68,7 +69,9 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_stream_recovers_after_capacity_overflow() {
+        const { assert!(NOTIFICATIONS_CHANNEL_CAPACITY.is_power_of_two()) };
         const OVERFLOW: usize = 16;
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
         let (sender, receiver) = broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY);
         let mut stream = notifications_stream_from_broadcast_receiver(receiver);
 
@@ -77,7 +80,10 @@ mod tests {
         }
 
         for offset in 0..NOTIFICATIONS_CHANNEL_CAPACITY {
-            let received = stream.next().await.expect("expected retained notification");
+            let received = tokio::time::timeout(DRAIN_TIMEOUT, stream.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for retained notification {offset}"))
+                .unwrap_or_else(|| panic!("stream ended early at retained notification {offset}"));
             assert_eq!(received, test_notification(OVERFLOW + offset));
         }
 

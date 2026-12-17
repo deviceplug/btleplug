@@ -15,7 +15,10 @@ use crate::{
         self, BDAddr, CentralEvent, CharPropFlags, Characteristic, Descriptor,
         PeripheralProperties, Service, ValueNotification, WriteType,
     },
-    common::{adapter_manager::AdapterManager, util::notifications_stream_from_broadcast_receiver},
+    common::{
+        adapter_manager::AdapterManager,
+        util::{NOTIFICATIONS_CHANNEL_CAPACITY, notifications_stream_from_broadcast_receiver},
+    },
 };
 use async_trait::async_trait;
 use futures::channel::mpsc::{Receiver, SendError, Sender};
@@ -112,7 +115,7 @@ impl Peripheral {
             services: Vec::new(),
             class: None,
         });
-        let (notifications_channel, _) = broadcast::channel(16);
+        let (notifications_channel, _) = broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY);
 
         let shared = Arc::new(Shared {
             properties,

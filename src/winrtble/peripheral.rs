@@ -412,6 +412,8 @@ impl Display for Peripheral {
         } else {
             ""
         };
+        // The name is chosen by the device. Print it quoted and escaped so that it cannot break
+        // up a log record or send control sequences to a terminal.
         write!(
             f,
             "{} {}{}",
@@ -420,7 +422,8 @@ impl Display for Peripheral {
                 .local_name
                 .read()
                 .unwrap()
-                .clone()
+                .as_ref()
+                .map(|name| format!("{:?}", name))
                 .unwrap_or_else(|| "(unknown)".to_string()),
             connected
         )

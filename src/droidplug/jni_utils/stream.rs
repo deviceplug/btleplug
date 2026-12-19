@@ -43,6 +43,7 @@ bind_java_type! {
 pub struct JSendStream {
     internal: Global<JObject<'static>>,
     vm: JavaVM,
+    finished: bool,
 }
 
 impl JSendStream {
@@ -50,6 +51,7 @@ impl JSendStream {
         Ok(Self {
             internal: env.new_global_ref(&**stream)?,
             vm: env.get_java_vm()?,
+            finished: false,
         })
     }
 
@@ -57,18 +59,25 @@ impl JSendStream {
         Ok(Self {
             internal: env.new_global_ref(obj)?,
             vm: env.get_java_vm()?,
+            finished: false,
         })
     }
 
     fn poll_next_internal(
-        &self,
+        &mut self,
         context: &mut Context<'_>,
     ) -> Result<Poll<Option<Result<Global<JObject<'static>>>>>> {
         self.vm.attach_current_thread(|env| {
             let jwaker = super::task::waker(env, context.waker().clone())?;
             let local = env.new_local_ref(self.internal.as_obj())?;
             let jstream = env.cast_local::<JStream>(local)?;
-            let result = jstream.poll_next(env, &jwaker)?;
+            let result = match jstream.poll_next(env, &jwaker) {
+                Ok(result) => result,
+                Err(err) => {
+                    super::task::close_waker_preserving_exception(env, &jwaker);
+                    return Err(err);
+                }
+            };
 
             if env.is_same_object(&result, JObject::null())? {
                 return Ok(Poll::Pending);
@@ -78,6 +87,7 @@ impl JSendStream {
             let stream_poll_obj = poll_result.get(env)?;
 
             if env.is_same_object(&stream_poll_obj, JObject::null())? {
+                self.finished = true;
                 return Ok(Poll::Ready(None));
             }
 
@@ -85,6 +95,23 @@ impl JSendStream {
             let obj = stream_poll.get(env)?;
             Ok(Poll::Ready(Some(Ok(env.new_global_ref(obj)?))))
         })
+    }
+}
+
+impl Drop for JSendStream {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let _ = self.vm.attach_current_thread(|env| -> Result<()> {
+            env.call_method(
+                self.internal.as_obj(),
+                jni_str!("cancel"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            Ok(())
+        });
     }
 }
 
@@ -99,7 +126,7 @@ impl ::std::ops::Deref for JSendStream {
 impl Stream for JSendStream {
     type Item = Result<Global<JObject<'static>>>;
 
-    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.poll_next_internal(context) {
             Ok(result) => result,
             Err(err) => Poll::Ready(Some(Err(err))),
@@ -206,6 +233,85 @@ mod test {
                 matches!(poll, Poll::Ready(None)),
                 "finished stream should end"
             );
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_jstream_wake_and_drop_close_wakers() {
+        use std::sync::Arc;
+
+        test_utils::with_env(|env| {
+            // Case 1: Woken stream closes waker immediately on add().
+            let data = Arc::new(test_utils::TestWakerData::new());
+            let waker = test_utils::test_waker(&data);
+            let stream_obj = new_queue_stream(env)?;
+            let mut stream = JSendStream::from_env(env, &stream_obj)?;
+
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_next(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let stored_waker = env
+                .get_field(
+                    &stream_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(!test_utils::waker_is_closed(env, &stored_waker)?);
+
+            let obj = new_object(env)?;
+            add(env, &stream_obj, &obj)?;
+            assert!(data.value());
+            assert_eq!(Arc::strong_count(&data), 2);
+            assert!(test_utils::waker_is_closed(env, &stored_waker)?);
+            let cleared_waker = env
+                .get_field(
+                    &stream_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(cleared_waker.is_null());
+
+            // Drain item, then park a second waker and drop the pending stream without waking.
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_next(&mut Context::from_waker(&waker))
+                    .is_ready()
+            );
+            data.set_value(false);
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_next(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert_eq!(Arc::strong_count(&data), 3);
+            let pending_waker = env
+                .get_field(
+                    &stream_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(!test_utils::waker_is_closed(env, &pending_waker)?);
+
+            drop(stream);
+            assert!(test_utils::waker_is_closed(env, &pending_waker)?);
+            assert_eq!(Arc::strong_count(&data), 2);
+            assert!(!data.value());
+            let cleared_waker = env
+                .get_field(
+                    &stream_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(cleared_waker.is_null());
 
             Ok(())
         })

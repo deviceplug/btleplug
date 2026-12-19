@@ -33,4 +33,12 @@ public interface Stream<T> {
      * @return The next item.
      */
     PollResult<StreamPoll<T>> pollNext(Waker waker);
+
+    /**
+     * Tells the {@link Stream} that its consumer has been dropped and will not
+     * poll it again. {@code jni_utils::stream::JSendStream} calls this when
+     * dropped before the stream finishes, so any stored {@link Waker} can be
+     * closed deterministically. The default implementation does nothing.
+     */
+    default void cancel() {}
 }

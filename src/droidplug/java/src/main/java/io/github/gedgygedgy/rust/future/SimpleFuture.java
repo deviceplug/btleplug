@@ -11,6 +11,7 @@ import io.github.gedgygedgy.rust.task.Waker;
 public class SimpleFuture<T> implements Future<T> {
     private Waker waker = null;
     private PollResult<T> result;
+    private boolean cancelled = false;
     private final Object lock = new Object();
 
     /**
@@ -39,15 +40,43 @@ public class SimpleFuture<T> implements Future<T> {
         return result;
     }
 
+    @Override
+    public void cancel() {
+        Waker waker;
+        synchronized (this.lock) {
+            this.cancelled = true;
+            waker = this.waker;
+            this.waker = null;
+        }
+        if (waker != null) {
+            waker.close();
+        }
+    }
+
+    /**
+     * Returns whether {@link #cancel} has been called, i.e. whether nothing is
+     * waiting for the result of this {@link SimpleFuture} any more.
+     */
+    public boolean isCancelled() {
+        synchronized (this.lock) {
+            return this.cancelled;
+        }
+    }
+
     private void wakeInternal(PollResult<T> result) {
         Waker waker = null;
         synchronized (this.lock) {
             assert this.result == null;
             this.result = result;
             waker = this.waker;
+            this.waker = null;
         }
         if (waker != null) {
-            waker.wake();
+            try {
+                waker.wake();
+            } finally {
+                waker.close();
+            }
         }
     }
 

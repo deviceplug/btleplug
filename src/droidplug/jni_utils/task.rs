@@ -1,7 +1,7 @@
 use ::jni::{
     Env, bind_java_type,
     errors::Result,
-    jni_sig,
+    jni_sig, jni_str,
     objects::{JObject, Reference},
 };
 use std::task::Waker;
@@ -20,6 +20,23 @@ pub fn waker<'a>(env: &mut Env<'a>, waker: Waker) -> Result<JObject<'a>> {
         &[(&runnable).into()],
     )?;
     Ok(obj)
+}
+
+pub(crate) fn close_waker_preserving_exception(env: &mut Env<'_>, jwaker: &JObject<'_>) {
+    let pending_ex = if env.exception_check() {
+        let ex = env.exception_occurred();
+        env.exception_clear();
+        ex
+    } else {
+        None
+    };
+    let _ = env.call_method(jwaker, jni_str!("close"), jni_sig!("()V"), &[]);
+    if env.exception_check() {
+        env.exception_clear();
+    }
+    if let Some(ex) = pending_ex {
+        let _ = env.throw(ex);
+    }
 }
 
 bind_java_type! {

@@ -26,4 +26,13 @@ public interface Future<T> {
      * yet.
      */
     PollResult<T> poll(Waker waker);
+
+    /**
+     * Tells the {@link Future} that its result is no longer wanted and that
+     * it will not be polled again. {@code jni_utils::future::JSendFuture}
+     * calls this when dropped before completion, so Java code can withdraw
+     * unstarted work and release any stored {@link Waker}. The default
+     * implementation does nothing.
+     */
+    default void cancel() {}
 }

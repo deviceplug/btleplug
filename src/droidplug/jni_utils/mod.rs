@@ -93,6 +93,27 @@ pub(crate) mod test_utils {
         Waker::from(data.clone())
     }
 
+    pub fn waker_is_closed(env: &mut Env, jwaker: &JObject) -> jni::errors::Result<bool> {
+        let runnable = env
+            .get_field(
+                jwaker,
+                jni_str!("wakeRunnable"),
+                jni_sig!("Lio/github/gedgygedgy/rust/ops/FnRunnable;"),
+            )?
+            .l()?;
+        let adapter = env
+            .get_field(
+                &runnable,
+                jni_str!("adapter"),
+                jni_sig!("Lio/github/gedgygedgy/rust/ops/FnAdapter;"),
+            )?
+            .l()?;
+        let data = env
+            .get_field(&adapter, jni_str!("data"), jni_sig!("J"))?
+            .j()?;
+        Ok(data == 0)
+    }
+
     struct GlobalJVM {
         jvm: JavaVM,
         class_loader: Global<JObject<'static>>,

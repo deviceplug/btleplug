@@ -413,14 +413,34 @@ impl<'a> From<JScanFilter<'a>> for JObject<'a> {
 }
 
 bind_java_type! {
+    pub JBuildVersion => android.os.Build::VERSION,
+    fields {
+        static sdk_int {
+            sig = jint,
+            name = "SDK_INT",
+            get = sdk_int,
+        },
+    },
+}
+
+bind_java_type! {
     pub JScanResult => android.bluetooth.le.ScanResult,
     methods {
-        fn get_tx_power() -> jint,
         fn get_rssi() -> jint,
     },
 }
 
+/// `ScanResult.TX_POWER_NOT_PRESENT`
+const TX_POWER_NOT_PRESENT: jint = 127;
+
 impl<'local> JScanResult<'local> {
+    pub fn get_tx_power(&self, env: &mut Env<'local>) -> Result<jint> {
+        if JBuildVersion::sdk_int(env)? < 26 {
+            return Ok(TX_POWER_NOT_PRESENT);
+        }
+        env.call_method(self, jni_str!("getTxPower"), jni_sig!("()I"), &[])?
+            .i()
+    }
     pub fn get_device(&self, env: &mut Env<'local>) -> Result<JBluetoothDevice<'local>> {
         let obj = env
             .call_method(
@@ -474,10 +494,9 @@ impl<'local> JScanResult<'local> {
             };
 
             let tx_power_level = self.get_tx_power(env)?;
-            const TX_POWER_NOT_PRESENT: jint = 127;
             let tx_power_level = if tx_power_level == TX_POWER_NOT_PRESENT {
                 match record.get_tx_power_level(env)? {
-                    TX_POWER_NOT_PRESENT => None,
+                    TX_POWER_NOT_PRESENT | i32::MIN => None,
                     tx_power_level => Some(tx_power_level as i16),
                 }
             } else {

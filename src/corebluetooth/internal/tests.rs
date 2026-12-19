@@ -190,6 +190,7 @@ impl NotificationFixture {
                     })
                     .collect(),
                 discovered: true,
+                undiscovered_characteristics: 0,
             },
         );
 
@@ -336,6 +337,7 @@ async fn characteristic_discovery_error_preserves_pending_characteristic_read() 
             cbservice: Retained::into_super(service),
             characteristics: HashMap::from([(characteristic_uuid, characteristic_internal)]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -407,6 +409,7 @@ async fn descriptor_discovery_error_preserves_pending_descriptor_read() {
             cbservice: Retained::into_super(service),
             characteristics: HashMap::from([(characteristic_uuid, characteristic_internal)]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -475,6 +478,7 @@ async fn descriptor_discovery_error_completes_service_discovery_without_descript
                 CharacteristicInternal::new(characteristic.clone()),
             )]),
             discovered: false,
+            undiscovered_characteristics: 1,
         },
     );
     let discovery = CoreBluetoothReplyFuture::default();
@@ -560,6 +564,7 @@ async fn characteristic_discovery_error_completes_service_with_no_characteristic
             cbservice: service.clone(),
             characteristics: HashMap::new(),
             discovered: false,
+            undiscovered_characteristics: 0,
         },
     );
     let discovery = CoreBluetoothReplyFuture::default();
@@ -688,6 +693,7 @@ fn check_discovered_with_no_waiting_future_does_not_panic() {
             cbservice: Retained::into_super(service),
             characteristics: HashMap::new(),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
     assert!(internal.services_discovered_future_state.is_empty());
@@ -730,6 +736,7 @@ async fn unrequested_descriptor_rediscovery_is_ignored() {
                 CharacteristicInternal::new(characteristic.clone()),
             )]),
             discovered: false,
+            undiscovered_characteristics: 1,
         },
     );
 
@@ -801,6 +808,7 @@ async fn descriptors_for_unknown_service_leave_discovery_pending() {
                 CharacteristicInternal::new(characteristic),
             )]),
             discovered: false,
+            undiscovered_characteristics: 1,
         },
     );
     let mut discovery = CoreBluetoothReplyFuture::default();
@@ -1599,6 +1607,7 @@ async fn rediscovery_preserves_pending_characteristic_read() {
                 CharacteristicInternal::new(characteristic),
             )]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -1697,6 +1706,7 @@ async fn rediscovery_errors_pending_read_of_removed_service() {
                 CharacteristicInternal::new(characteristic),
             )]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -1780,6 +1790,7 @@ async fn drain_pending_operations_errors_service_and_characteristic_queues() {
             cbservice: service,
             characteristics: HashMap::from([(characteristic_uuid, characteristic_internal)]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -1849,6 +1860,7 @@ async fn set_characteristics_removes_one_while_preserving_another() {
                 (kept_uuid, kept_characteristic),
             ]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -1925,6 +1937,7 @@ async fn remove_services_errors_only_the_invalidated_services() {
             cbservice: make_service(removed_uuid),
             characteristics: HashMap::from([(characteristic_uuid, removed_characteristic)]),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
     internal.services.insert(
@@ -1933,6 +1946,7 @@ async fn remove_services_errors_only_the_invalidated_services() {
             cbservice: make_service(kept_uuid),
             characteristics: HashMap::new(),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -1974,6 +1988,7 @@ async fn remove_services_reports_no_round_in_progress_for_stale_services() {
             cbservice: make_service(kept_uuid),
             characteristics: HashMap::new(),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
     internal.services.insert(
@@ -1982,6 +1997,7 @@ async fn remove_services_reports_no_round_in_progress_for_stale_services() {
             cbservice: make_service(removed_uuid),
             characteristics: HashMap::new(),
             discovered: true,
+            undiscovered_characteristics: 0,
         },
     );
 
@@ -2423,4 +2439,330 @@ fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
     }
 
     assert!(receiver.try_recv().is_err());
+}
+
+fn make_test_service(uuid: Uuid) -> Retained<CBService> {
+    let cbuuid = uuid_to_cbuuid(uuid);
+    let service =
+        unsafe { CBMutableService::initWithType_primary(CBMutableService::alloc(), &cbuuid, true) };
+    Retained::into_super(service)
+}
+
+fn make_test_characteristic(uuid: Uuid) -> Retained<CBCharacteristic> {
+    let cbuuid = uuid_to_cbuuid(uuid);
+    let characteristic = unsafe {
+        CBMutableCharacteristic::initWithType_properties_value_permissions(
+            CBMutableCharacteristic::alloc(),
+            &cbuuid,
+            CBCharacteristicProperties::Read,
+            None,
+            CBAttributePermissions::Readable,
+        )
+    };
+    Retained::into_super(characteristic)
+}
+
+#[tokio::test]
+async fn undiscovered_characteristics_tracks_normal_and_duplicate_descriptor_callbacks() {
+    let peripheral_uuid = Uuid::from_u128(0x3333_4444_5555_6666);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char1_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let char2_uuid = Uuid::from_u128(0x00002a1a_0000_1000_8000_00805f9b34fb);
+
+    let mut discovery = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery.get_state_clone());
+
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([
+            (char1_uuid, make_test_characteristic(char1_uuid)),
+            (char2_uuid, make_test_characteristic(char2_uuid)),
+        ]),
+        false,
+    );
+
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        2
+    );
+    assert!(!internal.services[&service_uuid].discovered);
+    assert_pending(&mut discovery, "waiting for both characteristics").await;
+
+    assert!(internal.set_characteristic_descriptors(
+        service_uuid,
+        char1_uuid,
+        HashMap::new(),
+        false
+    ));
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        1
+    );
+    assert!(!internal.services[&service_uuid].discovered);
+    assert_pending(&mut discovery, "waiting for second characteristic").await;
+
+    // Duplicate callback for char1 must not decrement the counter again.
+    assert!(internal.set_characteristic_descriptors(
+        service_uuid,
+        char1_uuid,
+        HashMap::new(),
+        false
+    ));
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        1
+    );
+    assert!(!internal.services[&service_uuid].discovered);
+    assert_pending(
+        &mut discovery,
+        "duplicate descriptor callback must not complete service",
+    )
+    .await;
+
+    assert!(internal.set_characteristic_descriptors(
+        service_uuid,
+        char2_uuid,
+        HashMap::new(),
+        false
+    ));
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        0
+    );
+    assert!(internal.services[&service_uuid].discovered);
+
+    let reply = tokio::time::timeout(Duration::from_secs(1), discovery)
+        .await
+        .expect("discovery should complete once all characteristics are discovered");
+    assert!(matches!(
+        reply,
+        CoreBluetoothReply::ServicesDiscovered(_, _)
+    ));
+
+    // Late duplicate after completion must not underflow.
+    assert!(internal.set_characteristic_descriptors(
+        service_uuid,
+        char2_uuid,
+        HashMap::new(),
+        false
+    ));
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        0
+    );
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn undiscovered_characteristics_empty_service_completes_immediately() {
+    let peripheral_uuid = Uuid::from_u128(0x4444_5555_6666_7777);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+
+    let discovery = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery.get_state_clone());
+
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(service_uuid, HashMap::new(), false);
+
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        0
+    );
+    assert!(internal.services[&service_uuid].discovered);
+    let reply = tokio::time::timeout(Duration::from_secs(1), discovery)
+        .await
+        .expect("empty service should complete discovery");
+    assert!(matches!(
+        reply,
+        CoreBluetoothReply::ServicesDiscovered(_, _)
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn undiscovered_characteristics_error_callbacks_complete_discovery() {
+    let peripheral_uuid = Uuid::from_u128(0x5555_6666_7777_8888);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let svc_char_err = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let svc_desc_err = Uuid::from_u128(0x00001810_0000_1000_8000_00805f9b34fb);
+    let char1_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let char2_uuid = Uuid::from_u128(0x00002a1a_0000_1000_8000_00805f9b34fb);
+
+    let mut discovery = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery.get_state_clone());
+
+    internal.set_discovered_services(
+        HashMap::from([
+            (svc_char_err, make_test_service(svc_char_err)),
+            (svc_desc_err, make_test_service(svc_desc_err)),
+        ]),
+        None,
+    );
+    internal.set_characteristics(svc_char_err, HashMap::new(), true);
+    assert!(internal.services[&svc_char_err].discovered);
+    assert_eq!(
+        internal.services[&svc_char_err].undiscovered_characteristics,
+        0
+    );
+
+    internal.set_characteristics(
+        svc_desc_err,
+        HashMap::from([
+            (char1_uuid, make_test_characteristic(char1_uuid)),
+            (char2_uuid, make_test_characteristic(char2_uuid)),
+        ]),
+        false,
+    );
+    assert!(internal.set_characteristic_descriptors(
+        svc_desc_err,
+        char1_uuid,
+        HashMap::new(),
+        true
+    ));
+    assert_eq!(
+        internal.services[&svc_desc_err].undiscovered_characteristics,
+        1
+    );
+    assert_pending(&mut discovery, "second characteristic still pending").await;
+
+    // Duplicate error callback for char1 must not decrement again.
+    assert!(internal.set_characteristic_descriptors(
+        svc_desc_err,
+        char1_uuid,
+        HashMap::new(),
+        true
+    ));
+    assert_eq!(
+        internal.services[&svc_desc_err].undiscovered_characteristics,
+        1
+    );
+    assert_pending(
+        &mut discovery,
+        "duplicate descriptor error must not complete service",
+    )
+    .await;
+
+    assert!(internal.set_characteristic_descriptors(
+        svc_desc_err,
+        char2_uuid,
+        HashMap::new(),
+        true
+    ));
+    assert_eq!(
+        internal.services[&svc_desc_err].undiscovered_characteristics,
+        0
+    );
+    assert!(internal.services[&svc_desc_err].discovered);
+
+    let reply = tokio::time::timeout(Duration::from_secs(1), discovery)
+        .await
+        .expect("discovery should complete after descriptor error callbacks");
+    assert!(matches!(
+        reply,
+        CoreBluetoothReply::ServicesDiscovered(_, _)
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn undiscovered_characteristics_resets_across_rediscovery() {
+    let peripheral_uuid = Uuid::from_u128(0x6666_7777_8888_9999);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char1_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let char2_uuid = Uuid::from_u128(0x00002a1a_0000_1000_8000_00805f9b34fb);
+
+    // Round 1
+    let discovery1 = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery1.get_state_clone());
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([
+            (char1_uuid, make_test_characteristic(char1_uuid)),
+            (char2_uuid, make_test_characteristic(char2_uuid)),
+        ]),
+        false,
+    );
+    internal.set_characteristic_descriptors(service_uuid, char1_uuid, HashMap::new(), false);
+    internal.set_characteristic_descriptors(service_uuid, char2_uuid, HashMap::new(), false);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), discovery1).await,
+        Ok(CoreBluetoothReply::ServicesDiscovered(_, _))
+    ));
+
+    // Round 2 (rediscovery of same service and characteristics)
+    let mut discovery2 = CoreBluetoothReplyFuture::default();
+    internal
+        .services_discovered_future_state
+        .push_back(discovery2.get_state_clone());
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([
+            (char1_uuid, make_test_characteristic(char1_uuid)),
+            (char2_uuid, make_test_characteristic(char2_uuid)),
+        ]),
+        false,
+    );
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        2
+    );
+    assert!(!internal.services[&service_uuid].discovered);
+    assert_pending(&mut discovery2, "rediscovery waiting on descriptors").await;
+
+    internal.set_characteristic_descriptors(service_uuid, char1_uuid, HashMap::new(), false);
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        1
+    );
+    assert_pending(
+        &mut discovery2,
+        "rediscovery waiting on second characteristic",
+    )
+    .await;
+
+    internal.set_characteristic_descriptors(service_uuid, char2_uuid, HashMap::new(), false);
+    assert_eq!(
+        internal.services[&service_uuid].undiscovered_characteristics,
+        0
+    );
+    assert!(internal.services[&service_uuid].discovered);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), discovery2).await,
+        Ok(CoreBluetoothReply::ServicesDiscovered(_, _))
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
 }

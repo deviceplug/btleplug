@@ -241,6 +241,7 @@ struct ServiceInternal {
     cbservice: Retained<CBService>,
     characteristics: HashMap<Uuid, CharacteristicInternal>,
     pub discovered: bool,
+    undiscovered_characteristics: usize,
 }
 
 impl ServiceInternal {
@@ -359,6 +360,7 @@ impl PeripheralInternal {
                             cbservice,
                             characteristics: HashMap::new(),
                             discovered: false,
+                            undiscovered_characteristics: 0,
                         },
                     );
                 }
@@ -406,6 +408,7 @@ impl PeripheralInternal {
             // service's real set (see #167 duplicate/late callbacks): leave
             // existing state untouched and just complete the service.
             service.discovered = true;
+            service.undiscovered_characteristics = 0;
             self.check_discovered();
             return;
         }
@@ -444,6 +447,7 @@ impl PeripheralInternal {
                 );
             }
         }
+        service.undiscovered_characteristics = service.characteristics.len();
         let now_empty = service.characteristics.is_empty();
         if now_empty {
             service.discovered = true;
@@ -478,6 +482,7 @@ impl PeripheralInternal {
         let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid) else {
             return false;
         };
+        let was_discovered = characteristic.discovered;
         if error {
             // `descriptors` is an empty placeholder here, not the
             // characteristic's real set: leave existing state untouched.
@@ -514,13 +519,13 @@ impl PeripheralInternal {
             characteristic.discovered = true;
         }
 
-        if !service
-            .characteristics
-            .values()
-            .any(|characteristic| !characteristic.discovered)
-        {
+        if !was_discovered {
+            service.undiscovered_characteristics =
+                service.undiscovered_characteristics.saturating_sub(1);
+        }
+        if !service.discovered && service.undiscovered_characteristics == 0 {
             service.discovered = true;
-            self.check_discovered()
+            self.check_discovered();
         }
         true
     }

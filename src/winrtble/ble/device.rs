@@ -90,11 +90,15 @@ impl BLEDevice {
             .ConnectionStatusChanged(&connection_status_handler)
             .map_err(|_| Error::Other("Could not add connection status handler".into()))?;
 
-        max_pdu_size_changed(gatt_session.MaxPduSize().unwrap());
+        if let Ok(mtu) = gatt_session.MaxPduSize() {
+            max_pdu_size_changed(mtu);
+        }
         let max_pdu_size_changed_handler =
             TypedEventHandler::<GattSession, _>::new(move |sender, _| {
-                if let Some(sender) = sender.as_ref() {
-                    max_pdu_size_changed(sender.MaxPduSize().unwrap());
+                if let Some(sender) = sender.as_ref()
+                    && let Ok(mtu) = sender.MaxPduSize()
+                {
+                    max_pdu_size_changed(mtu);
                 }
                 Ok(())
             });

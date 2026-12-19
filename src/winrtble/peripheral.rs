@@ -29,7 +29,10 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use futures::stream::Stream;
+use futures::{
+    future::{Either, select},
+    stream::Stream,
+};
 use log::{trace, warn};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -38,14 +41,13 @@ use serde_cr as serde;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::atomic::{AtomicBool, AtomicU16, Ordering},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use std::sync::Weak;
 use windows::Devices::Bluetooth::GenericAttributeProfile::GattCharacteristic;
 use windows::Devices::Bluetooth::{Advertisement::*, BluetoothAddressType};
 use windows::core::GUID;
@@ -76,12 +78,30 @@ pub struct Peripheral {
     shared: Arc<Shared>,
 }
 
+#[derive(Default)]
+struct ConnectionState {
+    active_id: Option<u64>,
+    next_id: u64,
+    connected: bool,
+}
+
+impl ConnectionState {
+    fn allocate_attempt_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+}
+
 struct Shared {
     device: tokio::sync::Mutex<Option<BLEDevice>>,
+    connection_state: Mutex<ConnectionState>,
+    /// Bumped only by `disconnect()` to cancel in-flight `connect()` attempts.
+    disconnect_gen: watch::Sender<u64>,
+    /// Bumped by `disconnect()` and active-device link loss to cancel `discover_services()`.
+    link_lost_gen: watch::Sender<u64>,
     adapter: Weak<AdapterManager<Peripheral>>,
     address: BDAddr,
     mtu: AtomicU16,
-    connected: AtomicBool,
     // Connection state. Neither of these allocates until it is first used, so that a peripheral
     // that is only ever seen advertising does not pay for them.
     ble_services: RwLock<HashMap<Uuid, BLEService>>,
@@ -139,15 +159,101 @@ fn add_advertised_services(
     added
 }
 
+impl Shared {
+    fn is_connected(&self) -> bool {
+        self.connection_state.lock().unwrap().connected
+    }
+
+    fn bump_disconnect(&self) {
+        self.disconnect_gen
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn bump_link_lost(&self) {
+        self.link_lost_gen
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn emit_event(&self, event: CentralEvent) {
+        if let Some(manager) = self.adapter.upgrade() {
+            manager.emit(event);
+        } else {
+            trace!("Could not emit an event. AdapterManager has been dropped");
+        }
+    }
+
+    fn handle_connection_status_changed(
+        &self,
+        attempt_id: u64,
+        attempt_link_lost: &AtomicBool,
+        is_connected: bool,
+    ) {
+        let emit_disconnected = {
+            let mut state = self.connection_state.lock().unwrap();
+            if state.active_id != Some(attempt_id) {
+                if !is_connected {
+                    attempt_link_lost.store(true, Ordering::Release);
+                }
+                return;
+            }
+            state.connected = is_connected;
+            if !is_connected {
+                self.bump_link_lost();
+                true
+            } else {
+                false
+            }
+        };
+
+        if emit_disconnected {
+            self.emit_event(CentralEvent::DeviceDisconnected(self.address.into()));
+        }
+    }
+
+    fn handle_max_pdu_size_changed(&self, attempt_id: u64, attempt_mtu: &AtomicU16, mtu: u16) {
+        let state = self.connection_state.lock().unwrap();
+        if state.active_id == Some(attempt_id) {
+            self.mtu.store(mtu, Ordering::Relaxed);
+        } else {
+            attempt_mtu.store(mtu, Ordering::Relaxed);
+        }
+    }
+
+    fn try_activate_attempt<R>(
+        &self,
+        attempt_id: u64,
+        attempt_link_lost: &AtomicBool,
+        attempt_mtu: &AtomicU16,
+        install_device: impl FnOnce() -> R,
+    ) -> Result<R> {
+        let mut state = self.connection_state.lock().unwrap();
+        if attempt_link_lost.load(Ordering::Acquire) {
+            return Err(Error::NotConnected);
+        }
+        state.active_id = Some(attempt_id);
+        state.connected = true;
+        let mtu = attempt_mtu.load(Ordering::Relaxed);
+        if mtu != 0 {
+            self.mtu.store(mtu, Ordering::Relaxed);
+        }
+        self.ble_services.write().unwrap().clear();
+        let replaced = install_device();
+        self.emit_event(CentralEvent::DeviceConnected(self.address.into()));
+        Ok(replaced)
+    }
+}
+
 impl Peripheral {
     pub(crate) fn new(adapter: Weak<AdapterManager<Self>>, address: BDAddr) -> Self {
         Peripheral {
             shared: Arc::new(Shared {
                 adapter,
                 device: tokio::sync::Mutex::new(None),
+                connection_state: Mutex::new(ConnectionState::default()),
+                disconnect_gen: watch::Sender::new(0),
+                link_lost_gen: watch::Sender::new(0),
                 address,
                 mtu: AtomicU16::new(api::DEFAULT_MTU_SIZE),
-                connected: AtomicBool::new(false),
                 ble_services: RwLock::new(HashMap::new()),
                 notifications_channel: OnceLock::new(),
                 address_type: RwLock::new(None),
@@ -406,193 +512,23 @@ impl Peripheral {
             .get_or_init(|| broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY).0)
     }
 
-    fn emit_event(&self, event: CentralEvent) {
-        if let Some(manager) = self.shared.adapter.upgrade() {
-            manager.emit(event);
-        } else {
-            trace!("Could not emit an event. AdapterManager has been dropped");
+    /// Runs `operation` until it completes, the link is lost, or `disconnect()` is called,
+    /// whichever comes first. Dropping `operation` releases the device lock if it holds it.
+    async fn until_link_lost<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut link_lost_rx = self.shared.link_lost_gen.subscribe();
+        let link_lost = pin!(link_lost_rx.changed());
+        let operation = pin!(operation);
+        match select(link_lost, operation).await {
+            Either::Left(_) => Err(Error::NotConnected),
+            Either::Right((result, _)) => result,
         }
     }
-}
 
-fn parse_service_data(data_type: u8, data: &[u8]) -> Option<(Uuid, Vec<u8>)> {
-    match data_type {
-        advertisement_data_type::SERVICE_DATA_16_BIT_UUID => {
-            let (uuid_bytes, rest) = data.split_first_chunk::<2>()?;
-            let uuid = uuid_from_u16(u16::from_le_bytes(*uuid_bytes));
-            Some((uuid, rest.to_owned()))
-        }
-        advertisement_data_type::SERVICE_DATA_32_BIT_UUID => {
-            let (uuid_bytes, rest) = data.split_first_chunk::<4>()?;
-            let uuid = uuid_from_u32(u32::from_le_bytes(*uuid_bytes));
-            Some((uuid, rest.to_owned()))
-        }
-        advertisement_data_type::SERVICE_DATA_128_BIT_UUID => {
-            let (uuid_bytes, rest) = data.split_first_chunk::<16>()?;
-            let uuid = Uuid::from_u128(u128::from_le_bytes(*uuid_bytes));
-            Some((uuid, rest.to_owned()))
-        }
-        _ => None,
-    }
-}
-
-impl Display for Peripheral {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let connected = if self.shared.connected.load(Ordering::Relaxed) {
-            " connected"
-        } else {
-            ""
-        };
-        // The name is chosen by the device. Print it quoted and escaped so that it cannot break
-        // up a log record or send control sequences to a terminal.
-        write!(
-            f,
-            "{} {}{}",
-            self.shared.address,
-            self.shared
-                .local_name
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|name| format!("{:?}", name))
-                .unwrap_or_else(|| "(unknown)".to_string()),
-            connected
-        )
-    }
-}
-
-impl Debug for Peripheral {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let connected = if self.shared.connected.load(Ordering::Relaxed) {
-            " connected"
-        } else {
-            ""
-        };
-        let properties = self.derive_properties();
-        let ble_services = self.shared.ble_services.read().unwrap();
-        write!(
-            f,
-            "{} properties: {:?}, services: {:?} {}",
-            self.shared.address, properties, ble_services, connected
-        )
-    }
-}
-
-#[async_trait]
-impl ApiPeripheral for Peripheral {
-    fn id(&self) -> PeripheralId {
-        PeripheralId(self.shared.address)
-    }
-
-    /// Returns the address of the peripheral.
-    fn address(&self) -> BDAddr {
-        self.shared.address
-    }
-
-    /// Returns the currently negotiated mtu size
-    fn mtu(&self) -> u16 {
-        self.shared.mtu.load(Ordering::Relaxed)
-    }
-
-    /// Returns the set of properties associated with the peripheral. These may be updated over time
-    /// as additional advertising reports are received.
-    async fn properties(&self) -> Result<Option<PeripheralProperties>> {
-        Ok(Some(self.derive_properties()))
-    }
-
-    fn services(&self) -> BTreeSet<Service> {
-        self.shared
-            .ble_services
-            .read()
-            .unwrap()
-            .values()
-            .map(|service| service.to_service())
-            .collect()
-    }
-
-    /// Returns true iff we are currently connected to the device.
-    async fn is_connected(&self) -> Result<bool> {
-        Ok(self.shared.connected.load(Ordering::Relaxed))
-    }
-
-    /// Creates a connection to the device. This is a synchronous operation; if this method returns
-    /// Ok there has been successful connection. Note that peripherals allow only one connection at
-    /// a time. Operations that attempt to communicate with a device will fail until it is connected.
-    async fn connect(&self) -> Result<()> {
-        {
-            let device_guard = self.shared.device.lock().await;
-            if let Some(d) = &*device_guard
-                && matches!(d.is_connected().await, Ok(true))
-            {
-                return Ok(());
-            }
-        }
-
-        let adapter_clone = self.shared.adapter.clone();
-        let address = self.shared.address;
-
-        let connection_status_changed = Box::new({
-            let shared_clone = Arc::downgrade(&self.shared);
-            move |is_connected| {
-                if let Some(shared) = shared_clone.upgrade() {
-                    shared.connected.store(is_connected, Ordering::Relaxed);
-                }
-
-                if !is_connected && let Some(adapter) = adapter_clone.upgrade() {
-                    adapter.emit(CentralEvent::DeviceDisconnected(address.into()));
-                }
-            }
-        });
-
-        let max_pdu_size_changed = Box::new({
-            let shared_clone = Arc::downgrade(&self.shared);
-            move |mtu| {
-                if let Some(shared) = shared_clone.upgrade() {
-                    shared.mtu.store(mtu, Ordering::Relaxed);
-                }
-            }
-        });
-
-        let device = BLEDevice::new(
-            self.shared.address,
-            connection_status_changed,
-            max_pdu_size_changed,
-        )
-        .await?;
-
-        device.connect().await?;
-        // Query the system-cached device name (GAP name) and update local_name
-        if let Ok(name) = device.name() {
-            let name_str = name.to_string();
-            if !name_str.is_empty() {
-                let mut local_name_guard = self.shared.local_name.write().unwrap();
-                *local_name_guard = Some(name_str);
-            }
-        }
-        let mut d = self.shared.device.lock().await;
-        // Services from a replaced BLEDevice are closed when it drops.
-        self.shared.ble_services.write().unwrap().clear();
-        *d = Some(device);
-        self.shared.connected.store(true, Ordering::Relaxed);
-        self.emit_event(CentralEvent::DeviceConnected(self.shared.address.into()));
-        Ok(())
-    }
-
-    /// Terminates a connection to the device. This is a synchronous operation.
-    async fn disconnect(&self) -> Result<()> {
-        // We need to clear the services because if this device is re-connected,
-        // the cached service objects will no longer be valid (they must be refreshed).
-        self.shared.ble_services.write().unwrap().clear();
+    async fn discover_services_inner(&self) -> Result<()> {
         let mut device = self.shared.device.lock().await;
-        *device = None;
-        self.shared.connected.store(false, Ordering::Relaxed);
-        self.emit_event(CentralEvent::DeviceDisconnected(self.shared.address.into()));
-        Ok(())
-    }
-
-    /// Discovers all characteristics for the device. This is a synchronous operation.
-    async fn discover_services(&self) -> Result<()> {
-        let mut device = self.shared.device.lock().await;
+        if !self.shared.is_connected() {
+            return Err(Error::NotConnected);
+        }
         if let Some(ref mut device) = *device {
             let gatt_services = device.discover_services().await?;
             for service in gatt_services {
@@ -663,6 +599,264 @@ impl ApiPeripheral for Peripheral {
             return Ok(());
         }
         Err(Error::NotConnected)
+    }
+
+    fn emit_event(&self, event: CentralEvent) {
+        self.shared.emit_event(event);
+    }
+}
+
+fn parse_service_data(data_type: u8, data: &[u8]) -> Option<(Uuid, Vec<u8>)> {
+    match data_type {
+        advertisement_data_type::SERVICE_DATA_16_BIT_UUID => {
+            let (uuid_bytes, rest) = data.split_first_chunk::<2>()?;
+            let uuid = uuid_from_u16(u16::from_le_bytes(*uuid_bytes));
+            Some((uuid, rest.to_owned()))
+        }
+        advertisement_data_type::SERVICE_DATA_32_BIT_UUID => {
+            let (uuid_bytes, rest) = data.split_first_chunk::<4>()?;
+            let uuid = uuid_from_u32(u32::from_le_bytes(*uuid_bytes));
+            Some((uuid, rest.to_owned()))
+        }
+        advertisement_data_type::SERVICE_DATA_128_BIT_UUID => {
+            let (uuid_bytes, rest) = data.split_first_chunk::<16>()?;
+            let uuid = Uuid::from_u128(u128::from_le_bytes(*uuid_bytes));
+            Some((uuid, rest.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+impl Display for Peripheral {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let connected = if self.shared.is_connected() {
+            " connected"
+        } else {
+            ""
+        };
+        // The name is chosen by the device. Print it quoted and escaped so that it cannot break
+        // up a log record or send control sequences to a terminal.
+        write!(
+            f,
+            "{} {}{}",
+            self.shared.address,
+            self.shared
+                .local_name
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|name| format!("{:?}", name))
+                .unwrap_or_else(|| "(unknown)".to_string()),
+            connected
+        )
+    }
+}
+
+impl Debug for Peripheral {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let connected = if self.shared.is_connected() {
+            " connected"
+        } else {
+            ""
+        };
+        let properties = self.derive_properties();
+        let ble_services = self.shared.ble_services.read().unwrap();
+        write!(
+            f,
+            "{} properties: {:?}, services: {:?} {}",
+            self.shared.address, properties, ble_services, connected
+        )
+    }
+}
+
+#[async_trait]
+impl ApiPeripheral for Peripheral {
+    fn id(&self) -> PeripheralId {
+        PeripheralId(self.shared.address)
+    }
+
+    /// Returns the address of the peripheral.
+    fn address(&self) -> BDAddr {
+        self.shared.address
+    }
+
+    /// Returns the currently negotiated mtu size
+    fn mtu(&self) -> u16 {
+        self.shared.mtu.load(Ordering::Relaxed)
+    }
+
+    /// Returns the set of properties associated with the peripheral. These may be updated over time
+    /// as additional advertising reports are received.
+    async fn properties(&self) -> Result<Option<PeripheralProperties>> {
+        Ok(Some(self.derive_properties()))
+    }
+
+    fn services(&self) -> BTreeSet<Service> {
+        self.shared
+            .ble_services
+            .read()
+            .unwrap()
+            .values()
+            .map(|service| service.to_service())
+            .collect()
+    }
+
+    /// Returns true iff we are currently connected to the device.
+    async fn is_connected(&self) -> Result<bool> {
+        Ok(self.shared.is_connected())
+    }
+
+    /// Creates a connection to the device. This is a synchronous operation; if this method returns
+    /// Ok there has been successful connection. Note that peripherals allow only one connection at
+    /// a time. Operations that attempt to communicate with a device will fail until it is connected.
+    async fn connect(&self) -> Result<()> {
+        let (attempt_id, mut disconnect_rx, attempt_link_lost, attempt_mtu) = {
+            let mut device_guard = self.shared.device.lock().await;
+            if let Some(d) = &*device_guard
+                && matches!(d.is_connected().await, Ok(true))
+            {
+                self.shared.connection_state.lock().unwrap().connected = true;
+                return Ok(());
+            }
+
+            // The previous connection was lost. Release its services, notification handlers,
+            // and BLEDevice before starting over so they cannot outlive a failed or cancelled
+            // reconnect attempt.
+            self.shared.ble_services.write().unwrap().clear();
+            let stale_device = device_guard.take();
+            let (was_connected, attempt_id) = {
+                let mut state = self.shared.connection_state.lock().unwrap();
+                let was_connected = if stale_device.is_some() {
+                    state.active_id = None;
+                    std::mem::replace(&mut state.connected, false)
+                } else {
+                    false
+                };
+                (was_connected, state.allocate_attempt_id())
+            };
+            if stale_device.is_some() {
+                self.shared.bump_link_lost();
+            }
+            drop(stale_device);
+            if was_connected {
+                self.emit_event(CentralEvent::DeviceDisconnected(self.shared.address.into()));
+            }
+
+            let disconnect_rx = self.shared.disconnect_gen.subscribe();
+            (
+                attempt_id,
+                disconnect_rx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU16::new(0)),
+            )
+        };
+
+        let connection_status_changed = Box::new({
+            let shared_clone = Arc::downgrade(&self.shared);
+            let attempt_link_lost = attempt_link_lost.clone();
+            move |is_connected| {
+                if let Some(shared) = shared_clone.upgrade() {
+                    shared.handle_connection_status_changed(
+                        attempt_id,
+                        &attempt_link_lost,
+                        is_connected,
+                    );
+                }
+            }
+        });
+
+        let max_pdu_size_changed = Box::new({
+            let shared_clone = Arc::downgrade(&self.shared);
+            let attempt_mtu = attempt_mtu.clone();
+            move |mtu| {
+                if let Some(shared) = shared_clone.upgrade() {
+                    shared.handle_max_pdu_size_changed(attempt_id, &attempt_mtu, mtu);
+                }
+            }
+        });
+
+        let connecting = pin!(async {
+            let device = BLEDevice::new(
+                self.shared.address,
+                connection_status_changed,
+                max_pdu_size_changed,
+            )
+            .await?;
+
+            device.connect().await?;
+            Ok::<_, Error>(device)
+        });
+        let device = match select(pin!(disconnect_rx.changed()), connecting).await {
+            Either::Left(_) => return Err(Error::NotConnected),
+            Either::Right((device, _)) => device?,
+        };
+
+        let mut d = self.shared.device.lock().await;
+        if !matches!(device.is_connected().await, Ok(true))
+            || disconnect_rx.has_changed().unwrap_or(true)
+        {
+            drop(d);
+            drop(device);
+            return Err(Error::NotConnected);
+        }
+
+        // Query the system-cached device name (GAP name) and update local_name
+        if let Ok(name) = device.name() {
+            let name_str = name.to_string();
+            if !name_str.is_empty() {
+                let mut local_name_guard = self.shared.local_name.write().unwrap();
+                *local_name_guard = Some(name_str);
+            }
+        }
+
+        let mut pending_device = Some(device);
+        let replaced_device =
+            self.shared
+                .try_activate_attempt(attempt_id, &attempt_link_lost, &attempt_mtu, || {
+                    d.replace(pending_device.take().unwrap())
+                });
+        drop(d);
+        drop(pending_device);
+        match replaced_device {
+            Ok(replaced) => {
+                drop(replaced);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Terminates a connection to the device. This is a synchronous operation.
+    async fn disconnect(&self) -> Result<()> {
+        // Wake any in-flight connect() or discover_services() immediately so they drop
+        // their attempt or release the device lock without waiting for pending GATT I/O.
+        self.shared.bump_disconnect();
+        self.shared.bump_link_lost();
+
+        let mut device = self.shared.device.lock().await;
+        // Bump again under the device lock to close the window where connect() or
+        // discover_services() subscribed just before we acquired the lock.
+        self.shared.bump_disconnect();
+        self.shared.bump_link_lost();
+
+        // We need to clear the services because if this device is re-connected,
+        // the cached service objects will no longer be valid (they must be refreshed).
+        // Cleared under the lock before dropping BLEDevice so discovery cannot leave
+        // services behind on a disconnected peripheral.
+        self.shared.ble_services.write().unwrap().clear();
+        {
+            let mut state = self.shared.connection_state.lock().unwrap();
+            state.active_id = None;
+            state.connected = false;
+        }
+        *device = None;
+        self.emit_event(CentralEvent::DeviceDisconnected(self.shared.address.into()));
+        Ok(())
+    }
+
+    /// Discovers all characteristics for the device. This is a synchronous operation.
+    async fn discover_services(&self) -> Result<()> {
+        self.until_link_lost(self.discover_services_inner()).await
     }
 
     /// Write some data to the characteristic. Returns an error if the write couldn't be send or (in

@@ -8,7 +8,7 @@ use objc2_core_bluetooth::{
 use objc2_foundation::{NSError, NSObjectProtocol, NSString, ns_string};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::task::Poll;
 use std::time::Duration;
@@ -21,9 +21,12 @@ struct RecordedSetNotify {
 
 struct TestPeripheralState {
     identifier: Retained<NSUUID>,
+    state: Mutex<CBPeripheralState>,
     set_notify_calls: Mutex<Vec<RecordedSetNotify>>,
     can_send_write_without_response: AtomicBool,
     write_without_response_calls: Mutex<Vec<Vec<u8>>>,
+    read_rssi_calls: AtomicUsize,
+    discover_services_calls: AtomicUsize,
 }
 
 define_class!(
@@ -92,6 +95,23 @@ define_class!(
                     .push(data.to_vec());
             }
         }
+
+        #[unsafe(method(state))]
+        fn state(&self) -> CBPeripheralState {
+            *self.ivars().state.lock().unwrap()
+        }
+
+        #[unsafe(method(readRSSI))]
+        fn read_rssi(&self) {
+            self.ivars().read_rssi_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        #[unsafe(method(discoverServices:))]
+        fn discover_services(&self, _services: Option<&NSArray<CBUUID>>) {
+            self.ivars()
+                .discover_services_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
     }
 );
 
@@ -99,11 +119,26 @@ impl TestPeripheral {
     fn new(identifier: Retained<NSUUID>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(TestPeripheralState {
             identifier,
+            state: Mutex::new(CBPeripheralState::Disconnected),
             set_notify_calls: Mutex::new(Vec::new()),
             can_send_write_without_response: AtomicBool::new(true),
             write_without_response_calls: Mutex::new(Vec::new()),
+            read_rssi_calls: AtomicUsize::new(0),
+            discover_services_calls: AtomicUsize::new(0),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_state(&self, state: CBPeripheralState) {
+        *self.ivars().state.lock().unwrap() = state;
+    }
+
+    fn read_rssi_calls(&self) -> usize {
+        self.ivars().read_rssi_calls.load(Ordering::SeqCst)
+    }
+
+    fn discover_services_calls(&self) -> usize {
+        self.ivars().discover_services_calls.load(Ordering::SeqCst)
     }
 
     fn set_notify_calls(&self) -> Vec<RecordedSetNotify> {
@@ -2972,6 +3007,158 @@ async fn drain_write_without_response_skips_abandoned_entries_before_checking_re
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), live_second).await,
         Ok(CoreBluetoothReply::Ok)
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn on_connect_dispatches_device_connected_before_completing_waiter() {
+    let peripheral_uuid = Uuid::from_u128(0x9999_aaaa_bbbb_cccc);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let mut connect_future = CoreBluetoothReplyFuture::default();
+    internal
+        .connected_future_state
+        .push_back(connect_future.get_state_clone());
+
+    // Capacity 0 channel guarantees send() cannot finish until the receiver polls.
+    let (mut event_sender, mut event_receiver) = mpsc::channel::<CoreBluetoothEvent>(0);
+
+    {
+        let mut connect_op = std::pin::pin!(internal.on_connect(peripheral_uuid, &event_sender));
+        // First poll blocks trying to dispatch DeviceConnected; waiter must still be pending.
+        assert!(matches!(futures::poll!(connect_op.as_mut()), Poll::Pending));
+        assert_pending(
+            &mut connect_future,
+            "connect future must not complete before DeviceConnected is dispatched",
+        )
+        .await;
+
+        // Receive DeviceConnected and finish on_connect.
+        let (event, ()) = futures::future::join(event_receiver.next(), connect_op).await;
+        assert!(matches!(
+            event,
+            Some(CoreBluetoothEvent::DeviceConnected { uuid }) if uuid == peripheral_uuid
+        ));
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), connect_future).await,
+        Ok(CoreBluetoothReply::Connected)
+    ));
+
+    // A subsequent disconnect event sent on the same channel strictly follows DeviceConnected.
+    let disconnect_send = event_sender.send(CoreBluetoothEvent::DeviceDisconnected {
+        uuid: peripheral_uuid,
+    });
+    let (send_res, disconnect_event) =
+        futures::future::join(disconnect_send, event_receiver.next()).await;
+    send_res.unwrap();
+    assert!(matches!(
+        disconnect_event,
+        Some(CoreBluetoothEvent::DeviceDisconnected { uuid }) if uuid == peripheral_uuid
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn disconnected_peripheral_does_not_hang_disconnect_read_rssi_or_discover_services() {
+    let peripheral_uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+
+    // Disconnected with no pending connect completes disconnect immediately.
+    peripheral.set_state(CBPeripheralState::Disconnected);
+    assert!(internal.should_complete_disconnect_immediately());
+
+    // Disconnected with a pending connect must NOT skip cancelPeripheralConnection.
+    let pending_connect = CoreBluetoothReplyFuture::default();
+    internal
+        .connected_future_state
+        .push_back(pending_connect.get_state_clone());
+    assert!(!internal.should_complete_disconnect_immediately());
+    internal.connected_future_state.clear();
+
+    // Connecting/Connected peripherals must go through cancelPeripheralConnection.
+    peripheral.set_state(CBPeripheralState::Connecting);
+    assert!(!internal.should_complete_disconnect_immediately());
+    peripheral.set_state(CBPeripheralState::Connected);
+    assert!(!internal.should_complete_disconnect_immediately());
+
+    // read_rssi and discover_services return NotConnected unless Connected.
+    for state in [
+        CBPeripheralState::Disconnected,
+        CBPeripheralState::Connecting,
+        CBPeripheralState::Disconnecting,
+    ] {
+        peripheral.set_state(state);
+        let rssi_fut = CoreBluetoothReplyFuture::default();
+        internal.read_rssi(rssi_fut.get_state_clone());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), rssi_fut).await,
+            Ok(CoreBluetoothReply::NotConnected)
+        ));
+        assert_eq!(peripheral.read_rssi_calls(), 0);
+        assert!(internal.read_rssi_future_state.is_empty());
+
+        let discover_fut = CoreBluetoothReplyFuture::default();
+        internal.discover_services(discover_fut.get_state_clone());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), discover_fut).await,
+            Ok(CoreBluetoothReply::NotConnected)
+        ));
+        assert_eq!(peripheral.discover_services_calls(), 0);
+        assert!(internal.services_discovered_future_state.is_empty());
+    }
+
+    // When Connected, both requests are submitted to CBPeripheral and queued.
+    peripheral.set_state(CBPeripheralState::Connected);
+    let mut rssi_fut = CoreBluetoothReplyFuture::default();
+    internal.read_rssi(rssi_fut.get_state_clone());
+    assert_eq!(peripheral.read_rssi_calls(), 1);
+    assert_eq!(internal.read_rssi_future_state.len(), 1);
+    assert_pending(&mut rssi_fut, "connected read_rssi waits for callback").await;
+
+    let mut discover_fut = CoreBluetoothReplyFuture::default();
+    internal.discover_services(discover_fut.get_state_clone());
+    assert_eq!(peripheral.discover_services_calls(), 1);
+    assert_eq!(internal.services_discovered_future_state.len(), 1);
+    assert_pending(
+        &mut discover_fut,
+        "connected discover_services waits for callback",
+    )
+    .await;
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn connection_failed_drains_queued_disconnect_waiters() {
+    let peripheral_uuid = Uuid::from_u128(0xbbbb_cccc_dddd_eeee);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+
+    let connect_fut = CoreBluetoothReplyFuture::default();
+    let disconnect_fut = CoreBluetoothReplyFuture::default();
+    internal
+        .connected_future_state
+        .push_back(connect_fut.get_state_clone());
+    internal
+        .disconnected_future_state
+        .push_back(disconnect_fut.get_state_clone());
+
+    internal.on_connection_failed(peripheral_uuid, "Connection timed out".to_string());
+
+    assert!(internal.connected_future_state.is_empty());
+    assert!(internal.disconnected_future_state.is_empty());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), connect_fut).await,
+        Ok(CoreBluetoothReply::Err(ref msg)) if msg == "Connection timed out"
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), disconnect_fut).await,
+        Ok(CoreBluetoothReply::Err(ref msg)) if msg == "Device disconnected"
     ));
 
     std::mem::forget(internal);

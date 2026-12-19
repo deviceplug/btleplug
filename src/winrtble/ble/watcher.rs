@@ -13,7 +13,7 @@
 
 use crate::{Error, Result, api::ScanFilter, winrtble::utils};
 use log::debug;
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashMap, sync::Mutex};
 use windows::{Devices::Bluetooth::Advertisement::*, Foundation::TypedEventHandler, core::Ref};
 
 const MATCH_CACHE_CAPACITY: usize = 1024;
@@ -55,20 +55,38 @@ impl From<windows::core::Error> for Error {
     }
 }
 
+/// The addresses whose advertisements matched the service filter during this
+/// scan, so that their scan responses are accepted as well. Holds the
+/// `MATCH_CACHE_CAPACITY` most recently matched addresses: every device in
+/// range shares the cache, so a full one must not turn new addresses away.
 #[derive(Default)]
 struct MatchCache {
-    addresses: HashSet<u64>,
+    /// Address to the value of `matches` when it last matched.
+    addresses: HashMap<u64, u64>,
+    matches: u64,
 }
 
 impl MatchCache {
     fn record(&mut self, address: u64) {
-        if self.addresses.len() < MATCH_CACHE_CAPACITY || self.addresses.contains(&address) {
-            self.addresses.insert(address);
+        self.matches += 1;
+        if self.addresses.len() >= MATCH_CACHE_CAPACITY
+            && !self.addresses.contains_key(&address)
+            && let Some(oldest) = self
+                .addresses
+                .iter()
+                .min_by_key(|&(_, &m)| m)
+                .map(|(&a, _)| a)
+        {
+            // Evict the least recently matched address. If it is still
+            // around, its next matching advertisement, which precedes its
+            // scan response, records it again.
+            self.addresses.remove(&oldest);
         }
+        self.addresses.insert(address, self.matches);
     }
 
     fn contains(&self, address: u64) -> bool {
-        self.addresses.contains(&address)
+        self.addresses.contains_key(&address)
     }
 }
 
@@ -207,7 +225,22 @@ mod tests {
         cache.record(MATCH_CACHE_CAPACITY as u64);
 
         assert_eq!(cache.addresses.len(), MATCH_CACHE_CAPACITY);
+        assert!(!cache.contains(0));
+        assert!(cache.contains(MATCH_CACHE_CAPACITY as u64));
+    }
+
+    #[test]
+    fn full_match_cache_evicts_least_recently_matched() {
+        let mut cache = MatchCache::default();
+        for address in 0..MATCH_CACHE_CAPACITY as u64 {
+            cache.record(address);
+        }
+        cache.record(0);
+        cache.record(MATCH_CACHE_CAPACITY as u64);
+
+        assert_eq!(cache.addresses.len(), MATCH_CACHE_CAPACITY);
         assert!(cache.contains(0));
-        assert!(!cache.contains(MATCH_CACHE_CAPACITY as u64));
+        assert!(!cache.contains(1));
+        assert!(cache.contains(MATCH_CACHE_CAPACITY as u64));
     }
 }

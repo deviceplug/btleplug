@@ -197,8 +197,10 @@ impl Peripheral {
         enable: bool,
     ) -> Result<()> {
         let future = self.with_obj(|env, obj| {
+            let service_uuid_obj = JUuid::new(env, characteristic.service_uuid)?;
             let uuid_obj = JUuid::new(env, characteristic.uuid)?;
-            let future = obj.set_characteristic_notification(env, &uuid_obj, enable)?;
+            let future =
+                obj.set_characteristic_notification(env, &service_uuid_obj, &uuid_obj, enable)?;
             Ok(JSendFuture::new(env, &future)?)
         })?;
         let result_ref = future.await?;
@@ -415,13 +417,14 @@ impl api::Peripheral for Peripheral {
         write_type: WriteType,
     ) -> Result<()> {
         let future = self.with_obj(|env, obj| {
+            let service = JUuid::new(env, characteristic.service_uuid)?;
             let uuid = JUuid::new(env, characteristic.uuid)?;
             let data_obj = super::jni_utils::arrays::slice_to_byte_array(env, data)?;
             let write_type = match write_type {
                 WriteType::WithResponse => 2,
                 WriteType::WithoutResponse => 1,
             };
-            let future = obj.write(env, &uuid, &data_obj.into(), write_type)?;
+            let future = obj.write(env, &service, &uuid, &data_obj.into(), write_type)?;
             Ok(JSendFuture::new(env, &future)?)
         })?;
         let result_ref = future.await?;
@@ -430,8 +433,9 @@ impl api::Peripheral for Peripheral {
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
         let future = self.with_obj(|env, obj| {
+            let service = JUuid::new(env, characteristic.service_uuid)?;
             let uuid = JUuid::new(env, characteristic.uuid)?;
-            let future = obj.read(env, &uuid)?;
+            let future = obj.read(env, &service, &uuid)?;
             Ok(JSendFuture::new(env, &future)?)
         })?;
         let result_ref = future.await?;
@@ -455,13 +459,12 @@ impl api::Peripheral for Peripheral {
 
     async fn notifications(&self) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>> {
         use futures::stream::StreamExt;
-        let shared = self.shared.clone();
         let stream = self.with_obj(|env, obj| {
             let stream = obj.get_notifications(env)?;
             Ok(JSendStream::new(env, &stream)?)
         })?;
         let stream = stream
-            .map(move |item| match item {
+            .map(|item| match item {
                 Ok(item) => {
                     let vm = jvm()?;
                     let result: crate::Result<_> = vm
@@ -471,17 +474,10 @@ impl api::Peripheral for Peripheral {
                                 env.cast_local::<JBluetoothGattCharacteristic>(local_obj)?;
                             let uuid = characteristic.get_uuid(env)?;
                             let value = characteristic.get_value(env)?;
-                            let service_uuid = shared
-                                .lock()
-                                .ok()
-                                .and_then(|guard| {
-                                    guard
-                                        .services
-                                        .iter()
-                                        .find(|s| s.characteristics.iter().any(|c| c.uuid == uuid))
-                                        .map(|s| s.uuid)
-                                })
-                                .unwrap_or_default();
+                            let service_uuid = match characteristic.get_service(env)? {
+                                Some(service) => service.get_uuid(env)?,
+                                None => uuid::Uuid::nil(),
+                            };
                             Ok(ValueNotification {
                                 uuid,
                                 service_uuid,
@@ -515,10 +511,12 @@ impl api::Peripheral for Peripheral {
 
     async fn write_descriptor(&self, descriptor: &Descriptor, data: &[u8]) -> Result<()> {
         let future = self.with_obj(|env, obj| {
+            let service = JUuid::new(env, descriptor.service_uuid)?;
             let characteristic = JUuid::new(env, descriptor.characteristic_uuid)?;
             let uuid = JUuid::new(env, descriptor.uuid)?;
             let data_obj = super::jni_utils::arrays::slice_to_byte_array(env, data)?;
-            let future = obj.write_descriptor(env, &characteristic, &uuid, &data_obj.into())?;
+            let future =
+                obj.write_descriptor(env, &service, &characteristic, &uuid, &data_obj.into())?;
             Ok(JSendFuture::new(env, &future)?)
         })?;
         let result_ref = future.await?;
@@ -527,9 +525,10 @@ impl api::Peripheral for Peripheral {
 
     async fn read_descriptor(&self, descriptor: &Descriptor) -> Result<Vec<u8>> {
         let future = self.with_obj(|env, obj| {
+            let service = JUuid::new(env, descriptor.service_uuid)?;
             let characteristic = JUuid::new(env, descriptor.characteristic_uuid)?;
             let uuid = JUuid::new(env, descriptor.uuid)?;
-            let future = obj.read_descriptor(env, &characteristic, &uuid)?;
+            let future = obj.read_descriptor(env, &service, &characteristic, &uuid)?;
             Ok(JSendFuture::new(env, &future)?)
         })?;
         let result_ref = future.await?;

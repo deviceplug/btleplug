@@ -114,13 +114,20 @@ impl<'local> JPeripheral<'local> {
         env.cast_local::<JFuture>(raw)
     }
 
-    pub fn read(&self, env: &mut Env<'local>, uuid: &JUuid<'local>) -> Result<JFuture<'local>> {
+    pub fn read(
+        &self,
+        env: &mut Env<'local>,
+        service: &JUuid<'local>,
+        uuid: &JUuid<'local>,
+    ) -> Result<JFuture<'local>> {
         let raw = env
             .call_method(
                 self,
                 jni_str!("read"),
-                jni_sig!("(Ljava/util/UUID;)Lio/github/gedgygedgy/rust/future/Future;"),
-                &[uuid.into()],
+                jni_sig!(
+                    "(Ljava/util/UUID;Ljava/util/UUID;)Lio/github/gedgygedgy/rust/future/Future;"
+                ),
+                &[service.into(), uuid.into()],
             )?
             .l()?;
         env.cast_local::<JFuture>(raw)
@@ -129,6 +136,7 @@ impl<'local> JPeripheral<'local> {
     pub fn write(
         &self,
         env: &mut Env<'local>,
+        service: &JUuid<'local>,
         uuid: &JUuid<'local>,
         data: &JObject<'local>,
         write_type: jint,
@@ -137,8 +145,10 @@ impl<'local> JPeripheral<'local> {
             .call_method(
                 self,
                 jni_str!("write"),
-                jni_sig!("(Ljava/util/UUID;[BI)Lio/github/gedgygedgy/rust/future/Future;"),
-                &[uuid.into(), data.into(), write_type.into()],
+                jni_sig!(
+                    "(Ljava/util/UUID;Ljava/util/UUID;[BI)Lio/github/gedgygedgy/rust/future/Future;"
+                ),
+                &[service.into(), uuid.into(), data.into(), write_type.into()],
             )?
             .l()?;
         env.cast_local::<JFuture>(raw)
@@ -147,6 +157,7 @@ impl<'local> JPeripheral<'local> {
     pub fn set_characteristic_notification(
         &self,
         env: &mut Env<'local>,
+        service: &JUuid<'local>,
         uuid: &JUuid<'local>,
         enable: bool,
     ) -> Result<JFuture<'local>> {
@@ -154,8 +165,10 @@ impl<'local> JPeripheral<'local> {
             .call_method(
                 self,
                 jni_str!("setCharacteristicNotification"),
-                jni_sig!("(Ljava/util/UUID;Z)Lio/github/gedgygedgy/rust/future/Future;"),
-                &[uuid.into(), enable.into()],
+                jni_sig!(
+                    "(Ljava/util/UUID;Ljava/util/UUID;Z)Lio/github/gedgygedgy/rust/future/Future;"
+                ),
+                &[service.into(), uuid.into(), enable.into()],
             )?
             .l()?;
         env.cast_local::<JFuture>(raw)
@@ -176,6 +189,7 @@ impl<'local> JPeripheral<'local> {
     pub fn read_descriptor(
         &self,
         env: &mut Env<'local>,
+        service: &JUuid<'local>,
         characteristic: &JUuid<'local>,
         uuid: &JUuid<'local>,
     ) -> Result<JFuture<'local>> {
@@ -184,9 +198,9 @@ impl<'local> JPeripheral<'local> {
                 self,
                 jni_str!("readDescriptor"),
                 jni_sig!(
-                    "(Ljava/util/UUID;Ljava/util/UUID;)Lio/github/gedgygedgy/rust/future/Future;"
+                    "(Ljava/util/UUID;Ljava/util/UUID;Ljava/util/UUID;)Lio/github/gedgygedgy/rust/future/Future;"
                 ),
-                &[characteristic.into(), uuid.into()],
+                &[service.into(), characteristic.into(), uuid.into()],
             )?
             .l()?;
         env.cast_local::<JFuture>(raw)
@@ -195,6 +209,7 @@ impl<'local> JPeripheral<'local> {
     pub fn write_descriptor(
         &self,
         env: &mut Env<'local>,
+        service: &JUuid<'local>,
         characteristic: &JUuid<'local>,
         uuid: &JUuid<'local>,
         data: &JObject<'local>,
@@ -204,9 +219,14 @@ impl<'local> JPeripheral<'local> {
                 self,
                 jni_str!("writeDescriptor"),
                 jni_sig!(
-                    "(Ljava/util/UUID;Ljava/util/UUID;[B)Lio/github/gedgygedgy/rust/future/Future;"
+                    "(Ljava/util/UUID;Ljava/util/UUID;Ljava/util/UUID;[B)Lio/github/gedgygedgy/rust/future/Future;"
                 ),
-                &[characteristic.into(), uuid.into(), data.into()],
+                &[
+                    service.into(),
+                    characteristic.into(),
+                    uuid.into(),
+                    data.into(),
+                ],
             )?
             .l()?;
         env.cast_local::<JFuture>(raw)
@@ -339,6 +359,25 @@ impl<'local> JBluetoothGattCharacteristic<'local> {
             .l()?;
         let uuid_obj = env.cast_local::<JUuid>(obj)?;
         uuid_obj.as_uuid(env)
+    }
+
+    pub fn get_service(
+        &self,
+        env: &mut Env<'local>,
+    ) -> Result<Option<JBluetoothGattService<'local>>> {
+        let obj = env
+            .call_method(
+                self,
+                jni_str!("getService"),
+                jni_sig!("()Landroid/bluetooth/BluetoothGattService;"),
+                &[],
+            )?
+            .l()?;
+        if obj.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(env.cast_local::<JBluetoothGattService>(obj)?))
+        }
     }
 
     pub fn get_properties(&self, env: &mut Env<'local>) -> Result<CharPropFlags> {

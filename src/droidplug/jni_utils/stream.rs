@@ -155,6 +155,17 @@ mod test {
         )
     }
 
+    fn new_queue_stream_with_capacity<'local>(
+        env: &mut Env<'local>,
+        capacity: i32,
+    ) -> Result<JObject<'local>> {
+        env.new_object(
+            jni_str!("io/github/gedgygedgy/rust/stream/QueueStream"),
+            jni_sig!("(I)V"),
+            &[capacity.into()],
+        )
+    }
+
     fn new_object<'local>(env: &mut Env<'local>) -> Result<JObject<'local>> {
         env.new_object(jni_str!("java/lang/Object"), jni_sig!("()V"), &[])
     }
@@ -449,6 +460,55 @@ mod test {
     }
 
     #[test]
+    fn test_queue_stream_drops_oldest_when_full() {
+        use futures::{StreamExt, executor::block_on};
+
+        test_utils::with_env(|env| {
+            let stream_obj = new_queue_stream_with_capacity(env, 2)?;
+            let objs = [new_object(env)?, new_object(env)?, new_object(env)?];
+            for obj in &objs {
+                add(env, &stream_obj, obj)?;
+            }
+            finish(env, &stream_obj)?;
+
+            let mut stream = JSendStream::from_env(env, &stream_obj)?;
+            for obj in &objs[1..] {
+                let actual = block_on(stream.next()).unwrap()?;
+                assert!(env.is_same_object(actual.as_obj(), obj)?);
+            }
+            assert!(block_on(stream.next()).is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_queue_stream_is_bounded_by_default() {
+        use futures::{StreamExt, executor::block_on};
+
+        test_utils::with_env(|env| {
+            let capacity = env
+                .get_static_field(
+                    jni_str!("io/github/gedgygedgy/rust/stream/QueueStream"),
+                    jni_str!("DEFAULT_CAPACITY"),
+                    jni_sig!("I"),
+                )?
+                .i()?;
+            let stream_obj = new_queue_stream(env)?;
+            let obj = new_object(env)?;
+            for _ in 0..capacity + 10 {
+                add(env, &stream_obj, &obj)?;
+            }
+            finish(env, &stream_obj)?;
+
+            let stream = JSendStream::from_env(env, &stream_obj)?;
+            assert_eq!(block_on(stream.count()), capacity as usize);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn test_jsendstream_drains_concurrent_adds_in_order() {
         use futures::{StreamExt, executor::block_on};
         use std::{sync::mpsc, time::Duration};
@@ -457,7 +517,8 @@ mod test {
         const ITEMS: i32 = 20_000;
 
         let (mut stream, stream_obj_global) = test_utils::with_env(|env| {
-            let stream_obj = new_queue_stream(env)?;
+            // Room for every item so nothing is dropped if the drain falls behind.
+            let stream_obj = new_queue_stream_with_capacity(env, ITEMS)?;
             let stream_obj_global = env.new_global_ref(&stream_obj)?;
             let stream = JSendStream::from_env(env, &stream_obj)?;
             Ok((stream, stream_obj_global))

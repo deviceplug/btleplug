@@ -122,10 +122,6 @@ class Peripheral {
                             long attemptElapsedMs = SystemClock.elapsedRealtime() - attemptStartMs;
                             if (newState == BluetoothGatt.STATE_DISCONNECTED
                                     && Peripheral.shouldRetryConnect(status, attempt, attemptElapsedMs)) {
-                                if (Peripheral.this.gatt != null) {
-                                    Peripheral.this.gatt.close();
-                                    Peripheral.this.gatt = null;
-                                }
                                 Peripheral.this.commandCallback = null;
                                 Peripheral.this.suppressDisconnectNotification = true;
                                 // Not kept: nothing here needs to cancel a pending retry, and a
@@ -158,7 +154,7 @@ class Peripheral {
 
             if (this.connected) {
                 Peripheral.this.wakeCommand(future, null);
-            } else if (this.gatt == null) {
+            } else {
                 try {
                     this.setCommandCallback(callback);
                     this.gatt = this.device.connectGatt(null, false, this.callback);
@@ -167,11 +163,6 @@ class Peripheral {
                     }
                 } catch (SecurityException ex) {
                     throw new PermissionDeniedException(ex);
-                }
-            } else {
-                this.setCommandCallback(callback);
-                if (!this.gatt.connect()) {
-                    throw new RuntimeException("Unable to reconnect to device");
                 }
             }
         });
@@ -190,14 +181,13 @@ class Peripheral {
                             @Override
                             public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
                                 Peripheral.this.asyncWithFuture(future, () -> {
-                                    if (status != BluetoothGatt.GATT_SUCCESS) {
-                                        throw new RuntimeException("Unable to disconnect, status: " + status);
+                                    if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                                        Peripheral.this.wakeCommand(future, null);
+                                        return;
                                     }
 
-                                    if (newState == BluetoothGatt.STATE_DISCONNECTED) {
-                                        Peripheral.this.gatt.close();
-                                        Peripheral.this.gatt = null;
-                                        Peripheral.this.wakeCommand(future, null);
+                                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                                        throw new RuntimeException("Unable to disconnect, status: " + status);
                                     }
                                 });
                             }
@@ -640,6 +630,8 @@ class Peripheral {
                         break;
                     case BluetoothGatt.STATE_DISCONNECTED:
                         Peripheral.this.connected = false;
+                        Peripheral.this.dispatchToCommandCallback("onConnectionStateChange", () -> gatt.close());
+                        Peripheral.this.gatt = null;
                         break;
                 }
                 // Reset before dispatch; the command callback below sets it back to true if needed.
@@ -647,11 +639,6 @@ class Peripheral {
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onConnectionStateChange",
                             () -> Peripheral.this.commandCallback.onConnectionStateChange(gatt, status, newState));
-                }
-                // Close it, or the client stays registered with Android and leaks.
-                if (newState == BluetoothGatt.STATE_DISCONNECTED && Peripheral.this.gatt == gatt) {
-                    gatt.close();
-                    Peripheral.this.gatt = null;
                 }
                 suppressDisconnectNotification = Peripheral.this.suppressDisconnectNotification;
                 // A failed connect closes the gatt and clears `connected` even if the state was CONNECTED.
@@ -783,10 +770,6 @@ class Peripheral {
         public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
             if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 Peripheral.this.asyncWithFuture(this.future, () -> {
-                    if (Peripheral.this.gatt != null) {
-                        Peripheral.this.gatt.close();
-                        Peripheral.this.gatt = null;
-                    }
                     throw new NotConnectedException();
                 });
             }

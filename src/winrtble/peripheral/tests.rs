@@ -1,7 +1,10 @@
 use super::{
-    advertisement_data_type, parse_advertised_name, parse_service_data, should_accept_name,
+    Peripheral, advertisement_data_type, parse_advertised_name, parse_service_data,
+    should_accept_name,
 };
+use crate::api::BDAddr;
 use crate::api::bleuuid::{uuid_from_u16, uuid_from_u32};
+use std::sync::Weak;
 
 #[test]
 fn advertised_name_removes_only_nul_padding() {
@@ -23,6 +26,18 @@ fn complete_name_cannot_be_replaced_by_short_name() {
     assert!(should_accept_name(true, true));
     assert!(should_accept_name(false, false));
     assert!(should_accept_name(false, true));
+}
+
+#[test]
+fn display_escapes_control_characters_in_name() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::from([1, 2, 3, 4, 5, 6]));
+    assert_eq!(peripheral.to_string(), "01:02:03:04:05:06 (unknown)");
+
+    *peripheral.shared.local_name.write().unwrap() = Some("Bob's\n INFO \x1b[2K".to_string());
+    assert_eq!(
+        peripheral.to_string(),
+        "01:02:03:04:05:06 \"Bob's\\n INFO \\u{1b}[2K\""
+    );
 }
 
 #[test]

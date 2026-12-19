@@ -28,6 +28,7 @@ pub struct Adapter {
     manager: Arc<AdapterManager<Peripheral>>,
     sender: Sender<CoreBluetoothMessage>,
     keep_alive: KeepAlive,
+    scan_keep_alive: Arc<ScanKeepAlive>,
 }
 
 /// Keeps an adapter's CoreBluetooth thread running. The adapter, every
@@ -37,11 +38,39 @@ pub struct Adapter {
 /// hold one, since it lives as long as the thread does.
 pub(crate) type KeepAlive = Arc<oneshot::Sender<()>>;
 
-/// Wraps a stream handed to the application so that it holds a `KeepAlive`,
+/// Stops scanning once every `Adapter` clone and `events()` stream has been
+/// dropped, even if held `Peripheral`s or notification streams keep the
+/// CoreBluetooth thread alive.
+#[derive(Debug)]
+struct ScanKeepAlive {
+    sender: Sender<CoreBluetoothMessage>,
+}
+
+impl ScanKeepAlive {
+    fn new(sender: Sender<CoreBluetoothMessage>) -> Arc<Self> {
+        Arc::new(Self { sender })
+    }
+}
+
+impl Drop for ScanKeepAlive {
+    fn drop(&mut self) {
+        if let Err(err) = self.sender.try_send(CoreBluetoothMessage::StopScanning)
+            && err.is_full()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let mut sender = self.sender.clone();
+            handle.spawn(async move {
+                let _ = sender.send(CoreBluetoothMessage::StopScanning).await;
+            });
+        }
+    }
+}
+
+/// Wraps a stream handed to the application so that it holds a keep-alive guard,
 /// and keeps delivering items after the adapter it came from is dropped.
-pub(crate) fn keep_alive_stream<T: 'static>(
+pub(crate) fn keep_alive_stream<T: 'static, G: Send + Unpin + 'static>(
     stream: Pin<Box<dyn Stream<Item = T> + Send>>,
-    keep_alive: Option<KeepAlive>,
+    keep_alive: G,
 ) -> Pin<Box<dyn Stream<Item = T> + Send>> {
     Box::pin(KeepAliveStream {
         stream,
@@ -49,12 +78,12 @@ pub(crate) fn keep_alive_stream<T: 'static>(
     })
 }
 
-struct KeepAliveStream<T> {
+struct KeepAliveStream<T, G> {
     stream: Pin<Box<dyn Stream<Item = T> + Send>>,
-    _keep_alive: Option<KeepAlive>,
+    _keep_alive: G,
 }
 
-impl<T> Stream for KeepAliveStream<T> {
+impl<T, G: Unpin> Stream for KeepAliveStream<T, G> {
     type Item = T;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
@@ -232,10 +261,12 @@ impl Adapter {
             }
         });
 
+        let scan_keep_alive = ScanKeepAlive::new(adapter_sender.clone());
         Ok(Adapter {
             manager,
             sender: adapter_sender,
             keep_alive: Arc::new(shutdown_sender),
+            scan_keep_alive,
         })
     }
 }
@@ -247,7 +278,7 @@ impl Central for Adapter {
     async fn events(&self) -> Result<Pin<Box<dyn Stream<Item = CentralEvent> + Send>>> {
         Ok(keep_alive_stream(
             self.manager.event_stream(),
-            Some(self.keep_alive.clone()),
+            (self.keep_alive.clone(), self.scan_keep_alive.clone()),
         ))
     }
 
@@ -409,5 +440,54 @@ mod tests {
             "dead detached entries accumulated: {}",
             detached.len()
         );
+    }
+
+    #[tokio::test]
+    async fn scan_keep_alive_sends_stop_scanning_while_peripheral_holds_keep_alive() {
+        let (msg_tx, mut msg_rx) = mpsc::channel::<CoreBluetoothMessage>(4);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let manager = Arc::new(AdapterManager::default());
+        let adapter = Adapter {
+            manager: manager.clone(),
+            sender: msg_tx.clone(),
+            keep_alive: Arc::new(shutdown_tx),
+            scan_keep_alive: ScanKeepAlive::new(msg_tx.clone()),
+        };
+
+        let uuid = Uuid::from_u128(0x1234_5678_9abc_def0);
+        let (_ev_tx, ev_rx) = mpsc::channel(1);
+        manager.add_peripheral(Peripheral::new(
+            uuid,
+            None,
+            None,
+            Arc::downgrade(&manager),
+            ev_rx,
+            msg_tx,
+        ));
+
+        let peripheral = adapter.peripheral(&uuid.into()).await.unwrap();
+        let notifications = peripheral.notifications().await.unwrap();
+        let events = adapter.events().await.unwrap();
+
+        // Dropping Adapter while events() is still alive must not stop scanning yet.
+        drop(adapter);
+        assert!(msg_rx.try_recv().is_err());
+        assert_eq!(shutdown_rx.try_recv(), Ok(None));
+
+        // Dropping events() triggers StopScanning while Peripheral keeps the thread alive.
+        drop(events);
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Ok(CoreBluetoothMessage::StopScanning)
+        ));
+        assert_eq!(shutdown_rx.try_recv(), Ok(None));
+
+        // Dropping Peripheral while notifications() is still alive still keeps the thread alive.
+        drop(peripheral);
+        assert_eq!(shutdown_rx.try_recv(), Ok(None));
+
+        // Dropping the last notification stream releases KeepAlive and triggers shutdown.
+        drop(notifications);
+        assert_eq!(shutdown_rx.try_recv(), Err(oneshot::Canceled));
     }
 }

@@ -46,15 +46,32 @@ public class QueueStream<T> implements Stream<T> {
         return result;
     }
 
+    @Override
+    public void cancel() {
+        Waker waker;
+        synchronized (this.lock) {
+            waker = this.waker;
+            this.waker = null;
+        }
+        if (waker != null) {
+            waker.close();
+        }
+    }
+
     private void doEvent(Runnable r) {
         Waker waker = null;
         synchronized (this.lock) {
             assert !this.finished;
             r.run();
             waker = this.waker;
+            this.waker = null;
         }
         if (waker != null) {
-            waker.wake();
+            try {
+                waker.wake();
+            } finally {
+                waker.close();
+            }
         }
     }
 

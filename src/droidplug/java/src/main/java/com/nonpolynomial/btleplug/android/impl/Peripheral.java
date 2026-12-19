@@ -69,9 +69,10 @@ class Peripheral {
     private int connectionLatency = -1;
     private int supervisionTimeout = -1;  // in 10ms units
 
-    private final Queue<Runnable> commandQueue = new LinkedList<>();
+    private final Queue<Command> commandQueue = new LinkedList<>();
     private final LinkedList<WeakReference<QueueStream<BluetoothGattCharacteristic>>> notificationStreams = new LinkedList<>();
     private boolean executingCommand = false;
+    private boolean drainingQueue = false;
     private CommandCallback commandCallback;
 
     public Peripheral(Adapter adapter, String address) {
@@ -88,7 +89,7 @@ class Peripheral {
     public Future<Void> connect() {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> this.attemptConnect(future, 0));
+            this.queueCommand(future, () -> this.attemptConnect(future, 0));
         }
         return future;
     }
@@ -172,7 +173,8 @@ class Peripheral {
     public Future<Void> disconnect() {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            // Queued without its future so it is never withdrawn if the caller stops awaiting.
+            this.queueCommand(null, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         Peripheral.this.wakeCommand(future, null);
@@ -236,7 +238,7 @@ class Peripheral {
     public Future<Integer> requestMtu(int mtu) {
         SimpleFuture<Integer> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -265,7 +267,7 @@ class Peripheral {
     public Future<byte[]> read(UUID uuid) {
         SimpleFuture<byte[]> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -301,7 +303,7 @@ class Peripheral {
     public Future<Void> write(UUID uuid, byte[] data, int writeType) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -339,7 +341,7 @@ class Peripheral {
     public Future<List<BluetoothGattService>> discoverServices() {
         SimpleFuture<List<BluetoothGattService>> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -370,7 +372,7 @@ class Peripheral {
     public Future<Void> setCharacteristicNotification(UUID uuid, boolean enable) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -429,7 +431,7 @@ class Peripheral {
     public Future<byte[]> readDescriptor(UUID characteristic, UUID uuid) {
         SimpleFuture<byte[]> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -465,7 +467,7 @@ class Peripheral {
     public Future<Void> writeDescriptor(UUID characteristic, UUID uuid, byte[] data) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -502,7 +504,7 @@ class Peripheral {
     public Future<Integer> readRemoteRssi() {
         SimpleFuture<Integer> future = new SimpleFuture<>();
         synchronized (this) {
-            this.queueCommand(() -> {
+            this.queueCommand(future, () -> {
                 this.asyncWithFuture(future, () -> {
                     if (!this.connected) {
                         throw new NotConnectedException();
@@ -561,9 +563,25 @@ class Peripheral {
         throw new NoSuchCharacteristicException();
     }
 
-    private void queueCommand(Runnable callback) {
+    private static final class Command {
+        // Null for a command that must run even if its caller stops waiting for it.
+        private final SimpleFuture<?> future;
+        private final Runnable callback;
+
+        Command(SimpleFuture<?> future, Runnable callback) {
+            this.future = future;
+            this.callback = callback;
+        }
+
+        boolean isWithdrawn() {
+            return this.future != null && this.future.isCancelled();
+        }
+    }
+
+    private void queueCommand(SimpleFuture<?> future, Runnable callback) {
         if (this.executingCommand) {
-            this.commandQueue.add(callback);
+            this.commandQueue.removeIf(Command::isWithdrawn);
+            this.commandQueue.add(new Command(future, callback));
         } else {
             this.executingCommand = true;
             callback.run();
@@ -578,11 +596,23 @@ class Peripheral {
     private void runNextCommand() {
         assert this.executingCommand;
         this.commandCallback = null;
-        if (this.commandQueue.isEmpty()) {
-            this.executingCommand = false;
-        } else {
-            Runnable callback = this.commandQueue.remove();
-            callback.run();
+        this.executingCommand = false;
+        if (this.drainingQueue) {
+            return;
+        }
+        this.drainingQueue = true;
+        try {
+            this.commandQueue.removeIf(Command::isWithdrawn);
+            while (!this.executingCommand && !this.commandQueue.isEmpty()) {
+                Command command = this.commandQueue.remove();
+                if (command.isWithdrawn()) {
+                    continue;
+                }
+                this.executingCommand = true;
+                command.callback.run();
+            }
+        } finally {
+            this.drainingQueue = false;
         }
     }
 

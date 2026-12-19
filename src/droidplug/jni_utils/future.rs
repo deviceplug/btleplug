@@ -35,6 +35,7 @@ bind_java_type! {
 pub struct JSendFuture {
     internal: Global<JObject<'static>>,
     vm: JavaVM,
+    completed: bool,
 }
 
 impl JSendFuture {
@@ -42,6 +43,7 @@ impl JSendFuture {
         Ok(Self {
             internal: env.new_global_ref(&**future)?,
             vm: env.get_java_vm()?,
+            completed: false,
         })
     }
 
@@ -49,24 +51,49 @@ impl JSendFuture {
         Ok(Self {
             internal: env.new_global_ref(obj)?,
             vm: env.get_java_vm()?,
+            completed: false,
         })
     }
 
     fn poll_internal(
-        &self,
+        &mut self,
         context: &mut Context<'_>,
     ) -> Result<Poll<Result<Global<JObject<'static>>>>> {
         self.vm.attach_current_thread(|env| {
             let jwaker = super::task::waker(env, context.waker().clone())?;
             let local = env.new_local_ref(self.internal.as_obj())?;
             let jfuture = env.cast_local::<JFuture>(local)?;
-            let result = jfuture.poll(env, &jwaker)?;
+            let result = match jfuture.poll(env, &jwaker) {
+                Ok(result) => result,
+                Err(err) => {
+                    super::task::close_waker_preserving_exception(env, &jwaker);
+                    return Err(err);
+                }
+            };
             Ok(if env.is_same_object(&result, JObject::null())? {
                 Poll::Pending
             } else {
+                self.completed = true;
                 Poll::Ready(Ok(env.new_global_ref(result)?))
             })
         })
+    }
+}
+
+impl Drop for JSendFuture {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let _ = self.vm.attach_current_thread(|env| -> Result<()> {
+            env.call_method(
+                self.internal.as_obj(),
+                jni_str!("cancel"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            Ok(())
+        });
     }
 }
 
@@ -81,7 +108,7 @@ impl ::std::ops::Deref for JSendFuture {
 impl Future for JSendFuture {
     type Output = Result<Global<JObject<'static>>>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         match self.poll_internal(context) {
             Ok(result) => result,
             Err(err) => Poll::Ready(Err(err)),
@@ -168,6 +195,126 @@ mod test {
             } else {
                 panic!("Poll result should be ready");
             }
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_jfuture_drop_cancels_and_closes_waker() {
+        use std::sync::Arc;
+
+        test_utils::with_env(|env| {
+            let data = Arc::new(test_utils::TestWakerData::new());
+            let waker = test_utils::test_waker(&data);
+
+            let future_obj = env.new_object(
+                jni_str!("io/github/gedgygedgy/rust/future/SimpleFuture"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            let is_cancelled = |env: &mut jni::Env| {
+                env.call_method(&future_obj, jni_str!("isCancelled"), jni_sig!("()Z"), &[])
+                    .unwrap()
+                    .z()
+                    .unwrap()
+            };
+            let future_local = env.new_local_ref(&future_obj)?;
+            let jfuture = env.cast_local::<JFuture>(future_local)?;
+            let mut future = JSendFuture::new(env, &jfuture)?;
+
+            assert!(
+                Future::poll(Pin::new(&mut future), &mut Context::from_waker(&waker)).is_pending()
+            );
+            assert_eq!(Arc::strong_count(&data), 3);
+            assert!(!is_cancelled(env));
+
+            let stored_waker = env
+                .get_field(
+                    &future_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(!stored_waker.is_null());
+            assert!(!test_utils::waker_is_closed(env, &stored_waker)?);
+
+            drop(future);
+            assert!(is_cancelled(env));
+            assert!(test_utils::waker_is_closed(env, &stored_waker)?);
+            assert_eq!(Arc::strong_count(&data), 2);
+            assert!(!data.value());
+            let cleared_waker = env
+                .get_field(
+                    &future_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(cleared_waker.is_null());
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_jfuture_wake_closes_waker_and_completed_drop_skips_cancel() {
+        use std::sync::Arc;
+
+        test_utils::with_env(|env| {
+            let data = Arc::new(test_utils::TestWakerData::new());
+            let waker = test_utils::test_waker(&data);
+
+            let future_obj = env.new_object(
+                jni_str!("io/github/gedgygedgy/rust/future/SimpleFuture"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            let future_local = env.new_local_ref(&future_obj)?;
+            let jfuture = env.cast_local::<JFuture>(future_local)?;
+            let mut future = JSendFuture::new(env, &jfuture)?;
+
+            assert!(
+                Future::poll(Pin::new(&mut future), &mut Context::from_waker(&waker)).is_pending()
+            );
+            let stored_waker = env
+                .get_field(
+                    &future_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(!test_utils::waker_is_closed(env, &stored_waker)?);
+
+            let obj = env.new_object(jni_str!("java/lang/Object"), jni_sig!("()V"), &[])?;
+            env.call_method(
+                &future_obj,
+                jni_str!("wake"),
+                jni_sig!("(Ljava/lang/Object;)V"),
+                &[(&obj).into()],
+            )?;
+            assert!(data.value());
+            assert_eq!(Arc::strong_count(&data), 2);
+            assert!(test_utils::waker_is_closed(env, &stored_waker)?);
+            let cleared_waker = env
+                .get_field(
+                    &future_obj,
+                    jni_str!("waker"),
+                    jni_sig!("Lio/github/gedgygedgy/rust/task/Waker;"),
+                )?
+                .l()?;
+            assert!(cleared_waker.is_null());
+
+            assert!(
+                Future::poll(Pin::new(&mut future), &mut Context::from_waker(&waker)).is_ready()
+            );
+            drop(future);
+            let cancelled = env
+                .call_method(&future_obj, jni_str!("isCancelled"), jni_sig!("()Z"), &[])?
+                .z()?;
+            assert!(!cancelled);
 
             Ok(())
         })

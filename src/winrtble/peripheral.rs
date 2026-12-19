@@ -615,22 +615,28 @@ impl ApiPeripheral for Peripheral {
                                 .into_values()
                                 .map(|characteristic| async {
                                     let c = characteristic.clone();
-                                    (
+                                    let descriptors =
+                                        match BLEDevice::get_characteristic_descriptors(&c).await {
+                                            Err(Error::NotConnected) => {
+                                                return Err(Error::NotConnected);
+                                            }
+                                            Ok(descriptors) => descriptors,
+                                            Err(_) => Vec::new(),
+                                        };
+                                    Ok((
                                         characteristic,
-                                        BLEDevice::get_characteristic_descriptors(&c)
-                                            .await
-                                            .unwrap_or(Vec::new())
+                                        descriptors
                                             .into_iter()
                                             .map(|descriptor| {
                                                 let descriptor = BLEDescriptor::new(descriptor);
                                                 (descriptor.uuid(), descriptor)
                                             })
                                             .collect(),
-                                    )
+                                    ))
                                 });
 
-                            let characteristics = futures::future::join_all(characteristics)
-                                .await
+                            let characteristics = futures::future::try_join_all(characteristics)
+                                .await?
                                 .into_iter()
                                 .map(|(characteristic, descriptors)| {
                                     let characteristic =
@@ -647,6 +653,7 @@ impl ApiPeripheral for Peripheral {
                                 },
                             );
                         }
+                        Err(Error::NotConnected) => return Err(Error::NotConnected),
                         Err(e) => {
                             warn!("get_characteristics_async {:?}", e);
                         }

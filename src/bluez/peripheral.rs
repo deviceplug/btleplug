@@ -15,7 +15,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display, Formatter};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 use crate::api::{
@@ -45,6 +45,32 @@ struct ServiceInternal {
     characteristics: HashMap<Uuid, CharacteristicInternal>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DiscoveredServices {
+    services: HashMap<Uuid, ServiceInternal>,
+    /// Maps each discovered BlueZ `CharacteristicId` to `(characteristic_uuid, service_uuid)` for
+    /// O(1) notification labelling.
+    characteristic_uuids: HashMap<CharacteristicId, (Uuid, Uuid)>,
+}
+
+impl DiscoveredServices {
+    fn from_services(services: HashMap<Uuid, ServiceInternal>) -> Self {
+        let mut characteristic_uuids = HashMap::new();
+        for service in services.values() {
+            for characteristic in service.characteristics.values() {
+                characteristic_uuids.insert(
+                    characteristic.info.id.clone(),
+                    (characteristic.info.uuid, service.info.uuid),
+                );
+            }
+        }
+        Self {
+            services,
+            characteristic_uuids,
+        }
+    }
+}
+
 #[cfg_attr(
     feature = "serde",
     derive(Serialize, Deserialize),
@@ -66,7 +92,7 @@ pub struct Peripheral {
     state: SessionState,
     device: DeviceId,
     mac_address: BDAddr,
-    services: Arc<Mutex<HashMap<Uuid, ServiceInternal>>>,
+    services: Arc<RwLock<DiscoveredServices>>,
 }
 
 fn get_characteristic<'a>(
@@ -99,14 +125,14 @@ impl Peripheral {
             state,
             device: device.id,
             mac_address: device.mac_address.into(),
-            services: Arc::new(Mutex::new(HashMap::new())),
+            services: Arc::new(RwLock::new(DiscoveredServices::default())),
         }
     }
 
     fn characteristic_info(&self, characteristic: &Characteristic) -> Result<CharacteristicInfo> {
-        let services = self.services.lock().map_err(Into::<Error>::into)?;
+        let discovered = self.services.read().map_err(Into::<Error>::into)?;
         get_characteristic(
-            &services,
+            &discovered.services,
             &characteristic.service_uuid,
             &characteristic.uuid,
         )
@@ -115,9 +141,9 @@ impl Peripheral {
     }
 
     fn descriptor_info(&self, descriptor: &Descriptor) -> Result<DescriptorInfo> {
-        let services = self.services.lock().map_err(Into::<Error>::into)?;
+        let discovered = self.services.read().map_err(Into::<Error>::into)?;
         let characteristic = get_characteristic(
-            &services,
+            &discovered.services,
             &descriptor.service_uuid,
             &descriptor.characteristic_uuid,
         )?;
@@ -146,8 +172,9 @@ impl api::Peripheral for Peripheral {
     }
 
     fn mtu(&self) -> u16 {
-        let services = self.services.lock().unwrap();
-        services
+        let discovered = self.services.read().unwrap();
+        discovered
+            .services
             .values()
             .flat_map(|s| s.characteristics.values())
             .find_map(|c| c.info.mtu)
@@ -173,8 +200,9 @@ impl api::Peripheral for Peripheral {
 
     fn services(&self) -> BTreeSet<Service> {
         self.services
-            .lock()
+            .read()
             .unwrap()
+            .services
             .values()
             .map(|service| service.into())
             .collect()
@@ -251,7 +279,8 @@ impl api::Peripheral for Peripheral {
                 }
             }
         }
-        *(self.services.lock().map_err(Into::<Error>::into)?) = services_internal;
+        *(self.services.write().map_err(Into::<Error>::into)?) =
+            DiscoveredServices::from_services(services_internal);
         Ok(())
     }
 
@@ -298,7 +327,7 @@ impl api::Peripheral for Peripheral {
         let events = self.session.device_event_stream(&device_id).await?;
         let services = self.services.clone();
         Ok(Box::pin(events.filter_map(move |event| {
-            ready(value_notification(event, &device_id, services.clone()))
+            ready(value_notification(event, &device_id, &services))
         })))
     }
 
@@ -327,37 +356,22 @@ impl api::Peripheral for Peripheral {
 fn value_notification(
     event: BluetoothEvent,
     device_id: &DeviceId,
-    services: Arc<Mutex<HashMap<Uuid, ServiceInternal>>>,
+    services: &RwLock<DiscoveredServices>,
 ) -> Option<ValueNotification> {
     match event {
         BluetoothEvent::Characteristic {
             id,
             event: CharacteristicEvent::Value { value },
         } if id.service().device() == *device_id => {
-            let services = services.lock().unwrap();
-            let (charac, service) = find_characteristic_by_id(&services, id.clone())?;
+            let (uuid, service_uuid) = *services.read().unwrap().characteristic_uuids.get(&id)?;
             Some(ValueNotification {
-                uuid: charac.uuid,
-                service_uuid: service.uuid,
+                uuid,
+                service_uuid,
                 value,
             })
         }
         _ => None,
     }
-}
-
-fn find_characteristic_by_id(
-    services: &HashMap<Uuid, ServiceInternal>,
-    characteristic_id: CharacteristicId,
-) -> Option<(&CharacteristicInfo, &ServiceInfo)> {
-    for service in services.values() {
-        for characteristic in service.characteristics.values() {
-            if characteristic.info.id == characteristic_id {
-                return Some((&characteristic.info, &service.info));
-            }
-        }
-    }
-    None
 }
 
 impl From<WriteType> for bluez_async::WriteType {
@@ -472,7 +486,12 @@ fn is_no_notify_session(error: &dbus::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_no_notify_session;
+    use super::{DiscoveredServices, is_no_notify_session, value_notification};
+    use crate::api::ValueNotification;
+    use bluez_async::{BluetoothEvent, CharacteristicEvent, CharacteristicId};
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use uuid::Uuid;
 
     #[test]
     fn no_notify_session_error_is_recognised() {
@@ -487,5 +506,51 @@ mod tests {
         let error =
             dbus::Error::new_custom("org.bluez.Error.NotPermitted", "No notify session started");
         assert!(!is_no_notify_session(&error));
+    }
+
+    fn characteristic_id(device: &str, characteristic: &str) -> CharacteristicId {
+        let path = format!("/org/bluez/hci0/{}/service0022/{}", device, characteristic);
+        serde_json::from_value(serde_json::json!({ "object_path": path })).unwrap()
+    }
+
+    fn value_event(id: &CharacteristicId) -> BluetoothEvent {
+        BluetoothEvent::Characteristic {
+            id: id.clone(),
+            event: CharacteristicEvent::Value { value: vec![1, 2] },
+        }
+    }
+
+    #[test]
+    fn value_notification_is_labelled_by_characteristic_id() {
+        let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let unknown = characteristic_id("dev_11_22_33_44_55_66", "char0044");
+        let foreign = characteristic_id("dev_AA_BB_CC_DD_EE_FF", "char0033");
+        let device_id = known.service().device();
+        let uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+        let services = RwLock::new(DiscoveredServices {
+            services: HashMap::new(),
+            characteristic_uuids: HashMap::from([
+                (known.clone(), (uuid, service_uuid)),
+                (foreign.clone(), (uuid, service_uuid)),
+            ]),
+        });
+
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &services),
+            Some(ValueNotification {
+                uuid,
+                service_uuid,
+                value: vec![1, 2],
+            })
+        );
+        assert_eq!(
+            value_notification(value_event(&unknown), &device_id, &services),
+            None
+        );
+        assert_eq!(
+            value_notification(value_event(&foreign), &device_id, &services),
+            None
+        );
     }
 }

@@ -45,6 +45,7 @@ use std::{
     future::Future,
     ops::Deref,
     pin::pin,
+    sync::Arc,
     thread,
 };
 use tokio::runtime;
@@ -203,6 +204,12 @@ struct PendingWriteWithoutResponse {
     fut: CoreBluetoothReplyStateShared,
 }
 
+impl PendingWriteWithoutResponse {
+    fn is_abandoned(&self) -> bool {
+        Arc::strong_count(&self.fut) == 1
+    }
+}
+
 #[derive(Debug)]
 struct PendingNotificationRequest {
     enabled: bool,
@@ -268,6 +275,16 @@ fn drain_write_without_response_matching(
         }
     }
     *queue = remaining;
+}
+
+fn queue_write_without_response(
+    queue: &mut VecDeque<PendingWriteWithoutResponse>,
+    pending: PendingWriteWithoutResponse,
+) {
+    if queue.len() == queue.capacity() {
+        queue.retain(|queued| !queued.is_abandoned());
+    }
+    queue.push_back(pending);
 }
 
 struct PeripheralInternal {
@@ -676,6 +693,71 @@ impl PeripheralInternal {
                     request.enabled,
                     &characteristic.characteristic,
                 );
+            }
+        }
+    }
+
+    fn enqueue_write_without_response(
+        &mut self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+        data: Vec<u8>,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
+        queue_write_without_response(
+            &mut self.write_without_response_queue,
+            PendingWriteWithoutResponse {
+                service_uuid,
+                characteristic_uuid,
+                data,
+                fut,
+            },
+        );
+        self.drain_write_without_response_queue();
+    }
+
+    fn drain_write_without_response_queue(&mut self) {
+        while let Some(pending) = self.write_without_response_queue.pop_front() {
+            if pending.is_abandoned() {
+                continue;
+            }
+            if !unsafe { self.peripheral.canSendWriteWithoutResponse() } {
+                self.write_without_response_queue.push_front(pending);
+                break;
+            }
+            if let Some(service) = self.services.get(&pending.service_uuid) {
+                if let Some(characteristic) =
+                    service.characteristics.get(&pending.characteristic_uuid)
+                {
+                    unsafe {
+                        self.peripheral.writeValue_forCharacteristic_type(
+                            &NSData::from_vec(pending.data),
+                            &characteristic.characteristic,
+                            CBCharacteristicWriteType::WithoutResponse,
+                        );
+                    }
+                    pending
+                        .fut
+                        .lock()
+                        .unwrap()
+                        .set_reply(CoreBluetoothReply::Ok);
+                } else {
+                    pending
+                        .fut
+                        .lock()
+                        .unwrap()
+                        .set_reply(CoreBluetoothReply::Err(
+                            "Characteristic no longer available".into(),
+                        ));
+                }
+            } else {
+                pending
+                    .fut
+                    .lock()
+                    .unwrap()
+                    .set_reply(CoreBluetoothReply::Err(
+                        "Service no longer available".into(),
+                    ));
             }
         }
     }
@@ -1381,26 +1463,12 @@ impl CoreBluetoothInternal {
             trace!("Writing value! With kind {:?}", kind);
             match kind {
                 WriteType::WithoutResponse => {
-                    if unsafe { peripheral.peripheral.canSendWriteWithoutResponse() } {
-                        unsafe {
-                            peripheral.peripheral.writeValue_forCharacteristic_type(
-                                &NSData::from_vec(data),
-                                &characteristic.characteristic,
-                                CBCharacteristicWriteType::WithoutResponse,
-                            );
-                        }
-                        fut.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
-                    } else {
-                        trace!("Queueing write-without-response (peripheral not ready)");
-                        peripheral.write_without_response_queue.push_back(
-                            PendingWriteWithoutResponse {
-                                service_uuid,
-                                characteristic_uuid,
-                                data,
-                                fut,
-                            },
-                        );
-                    }
+                    peripheral.enqueue_write_without_response(
+                        service_uuid,
+                        characteristic_uuid,
+                        data,
+                        fut,
+                    );
                 }
                 WriteType::WithResponse => {
                     unsafe {
@@ -1418,46 +1486,7 @@ impl CoreBluetoothInternal {
 
     fn drain_write_without_response_queue(&mut self, peripheral_uuid: Uuid) {
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            while let Some(pending) = peripheral.write_without_response_queue.pop_front() {
-                if !unsafe { peripheral.peripheral.canSendWriteWithoutResponse() } {
-                    peripheral.write_without_response_queue.push_front(pending);
-                    break;
-                }
-                if let Some(service) = peripheral.services.get(&pending.service_uuid) {
-                    if let Some(characteristic) =
-                        service.characteristics.get(&pending.characteristic_uuid)
-                    {
-                        unsafe {
-                            peripheral.peripheral.writeValue_forCharacteristic_type(
-                                &NSData::from_vec(pending.data),
-                                &characteristic.characteristic,
-                                CBCharacteristicWriteType::WithoutResponse,
-                            );
-                        }
-                        pending
-                            .fut
-                            .lock()
-                            .unwrap()
-                            .set_reply(CoreBluetoothReply::Ok);
-                    } else {
-                        pending
-                            .fut
-                            .lock()
-                            .unwrap()
-                            .set_reply(CoreBluetoothReply::Err(
-                                "Characteristic no longer available".into(),
-                            ));
-                    }
-                } else {
-                    pending
-                        .fut
-                        .lock()
-                        .unwrap()
-                        .set_reply(CoreBluetoothReply::Err(
-                            "Service no longer available".into(),
-                        ));
-                }
-            }
+            peripheral.drain_write_without_response_queue();
         }
     }
 

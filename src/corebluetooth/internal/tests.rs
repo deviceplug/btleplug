@@ -22,6 +22,8 @@ struct RecordedSetNotify {
 struct TestPeripheralState {
     identifier: Retained<NSUUID>,
     set_notify_calls: Mutex<Vec<RecordedSetNotify>>,
+    can_send_write_without_response: AtomicBool,
+    write_without_response_calls: Mutex<Vec<Vec<u8>>>,
 }
 
 define_class!(
@@ -67,6 +69,29 @@ define_class!(
                     enabled,
                 });
         }
+
+        #[unsafe(method(canSendWriteWithoutResponse))]
+        fn can_send_write_without_response(&self) -> bool {
+            self.ivars()
+                .can_send_write_without_response
+                .load(Ordering::SeqCst)
+        }
+
+        #[unsafe(method(writeValue:forCharacteristic:type:))]
+        fn write_value_for_characteristic_type(
+            &self,
+            data: &NSData,
+            _characteristic: &CBCharacteristic,
+            write_type: CBCharacteristicWriteType,
+        ) {
+            if write_type == CBCharacteristicWriteType::WithoutResponse {
+                self.ivars()
+                    .write_without_response_calls
+                    .lock()
+                    .unwrap()
+                    .push(data.to_vec());
+            }
+        }
     }
 );
 
@@ -75,12 +100,28 @@ impl TestPeripheral {
         let this = Self::alloc().set_ivars(TestPeripheralState {
             identifier,
             set_notify_calls: Mutex::new(Vec::new()),
+            can_send_write_without_response: AtomicBool::new(true),
+            write_without_response_calls: Mutex::new(Vec::new()),
         });
         unsafe { msg_send![super(this), init] }
     }
 
     fn set_notify_calls(&self) -> Vec<RecordedSetNotify> {
         self.ivars().set_notify_calls.lock().unwrap().clone()
+    }
+
+    fn set_can_send_write_without_response(&self, ready: bool) {
+        self.ivars()
+            .can_send_write_without_response
+            .store(ready, Ordering::SeqCst);
+    }
+
+    fn write_without_response_calls(&self) -> Vec<Vec<u8>> {
+        self.ivars()
+            .write_without_response_calls
+            .lock()
+            .unwrap()
+            .clone()
     }
 }
 
@@ -2761,6 +2802,176 @@ async fn undiscovered_characteristics_resets_across_rediscovery() {
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), discovery2).await,
         Ok(CoreBluetoothReply::ServicesDiscovered(_, _))
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn write_without_response_preserves_fifo_order_when_ready_with_queued_write() {
+    let peripheral_uuid = Uuid::from_u128(0x7777_8888_9999_aaaa);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([(char_uuid, make_test_characteristic(char_uuid))]),
+        false,
+    );
+
+    peripheral.set_can_send_write_without_response(false);
+    let mut first = CoreBluetoothReplyFuture::default();
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![1],
+        first.get_state_clone(),
+    );
+    assert!(peripheral.write_without_response_calls().is_empty());
+    assert_pending(&mut first, "first write queued while not ready").await;
+
+    // Peripheral becomes ready before ReadyToSendWriteWithoutResponse is processed.
+    peripheral.set_can_send_write_without_response(true);
+    let second = CoreBluetoothReplyFuture::default();
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![2],
+        second.get_state_clone(),
+    );
+
+    assert_eq!(
+        peripheral.write_without_response_calls(),
+        vec![vec![1], vec![2]]
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), first).await,
+        Ok(CoreBluetoothReply::Ok)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), second).await,
+        Ok(CoreBluetoothReply::Ok)
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn abandoned_write_without_response_requests_do_not_accumulate() {
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let characteristic_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+    let request = |waiter: &CoreBluetoothReplyFuture| PendingWriteWithoutResponse {
+        service_uuid,
+        characteristic_uuid,
+        data: vec![0; 180],
+        fut: waiter.get_state_clone(),
+    };
+    let mut queue = VecDeque::new();
+
+    let mut waiter = CoreBluetoothReplyFuture::default();
+    queue_write_without_response(&mut queue, request(&waiter));
+    for _ in 0..10_000 {
+        let timed_out = CoreBluetoothReplyFuture::default();
+        queue_write_without_response(&mut queue, request(&timed_out));
+    }
+
+    assert!(
+        queue.len() < 100,
+        "{} requests are queued for a single waiting caller",
+        queue.len()
+    );
+    let waiting: Vec<_> = queue
+        .iter()
+        .filter(|pending| !pending.is_abandoned())
+        .collect();
+    assert_eq!(waiting.len(), 1);
+    assert!(Arc::ptr_eq(&waiting[0].fut, &waiter.get_state_clone()));
+    assert_pending(
+        &mut waiter,
+        "waiting caller's queued write-without-response",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn drain_write_without_response_skips_abandoned_entries_before_checking_ready() {
+    let peripheral_uuid = Uuid::from_u128(0x8888_9999_aaaa_bbbb);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+    let char_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+
+    internal.set_discovered_services(
+        HashMap::from([(service_uuid, make_test_service(service_uuid))]),
+        None,
+    );
+    internal.set_characteristics(
+        service_uuid,
+        HashMap::from([(char_uuid, make_test_characteristic(char_uuid))]),
+        false,
+    );
+
+    peripheral.set_can_send_write_without_response(false);
+    let abandoned_head = CoreBluetoothReplyFuture::default();
+    let live_first = CoreBluetoothReplyFuture::default();
+    let abandoned_mid = CoreBluetoothReplyFuture::default();
+    let live_second = CoreBluetoothReplyFuture::default();
+
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![1],
+        abandoned_head.get_state_clone(),
+    );
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![2],
+        live_first.get_state_clone(),
+    );
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![3],
+        abandoned_mid.get_state_clone(),
+    );
+    internal.enqueue_write_without_response(
+        service_uuid,
+        char_uuid,
+        vec![4],
+        live_second.get_state_clone(),
+    );
+    assert_eq!(internal.write_without_response_queue.len(), 4);
+
+    drop(abandoned_head);
+    drop(abandoned_mid);
+
+    // Even while not ready, draining discards abandoned head entries before stopping.
+    internal.drain_write_without_response_queue();
+    assert_eq!(internal.write_without_response_queue.len(), 3);
+    assert!(peripheral.write_without_response_calls().is_empty());
+
+    // Once ready, only the live entries are written in FIFO order.
+    peripheral.set_can_send_write_without_response(true);
+    internal.drain_write_without_response_queue();
+    assert!(internal.write_without_response_queue.is_empty());
+    assert_eq!(
+        peripheral.write_without_response_calls(),
+        vec![vec![2], vec![4]]
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), live_first).await,
+        Ok(CoreBluetoothReply::Ok)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), live_second).await,
+        Ok(CoreBluetoothReply::Ok)
     ));
 
     std::mem::forget(internal);

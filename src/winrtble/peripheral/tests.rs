@@ -2,10 +2,25 @@ use super::{
     MAX_ADVERTISED_SERVICES, Peripheral, add_advertised_services, advertisement_data_type,
     parse_advertised_name, parse_service_data, should_accept_name,
 };
-use crate::api::BDAddr;
-use crate::api::bleuuid::{uuid_from_u16, uuid_from_u32};
-use std::collections::HashSet;
-use std::sync::Weak;
+use crate::{
+    Error, Result,
+    api::{
+        BDAddr, CentralEvent, Peripheral as _,
+        bleuuid::{uuid_from_u16, uuid_from_u32},
+    },
+    common::adapter_manager::AdapterManager,
+};
+use futures::StreamExt;
+use std::{
+    collections::HashSet,
+    future::pending,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+    },
+    time::Duration,
+};
+use tokio::time::timeout;
 
 #[test]
 fn advertised_name_removes_only_nul_padding() {
@@ -150,4 +165,230 @@ fn new_peripheral_defers_connection_state_allocations() {
     assert!(peripheral.shared.notifications_channel.get().is_some());
     let sender2 = peripheral.notifications_sender() as *const _;
     assert_eq!(sender1, sender2);
+}
+
+#[tokio::test]
+async fn pre_install_status_callbacks_do_not_mark_connected_or_emit_disconnect() {
+    let manager = Arc::new(AdapterManager::default());
+    let mut events = manager.event_stream();
+    let peripheral = Peripheral::new(Arc::downgrade(&manager), BDAddr::from([1, 2, 3, 4, 5, 6]));
+
+    let attempt_id = peripheral
+        .shared
+        .connection_state
+        .lock()
+        .unwrap()
+        .allocate_attempt_id();
+    let attempt_link_lost = AtomicBool::new(false);
+    let attempt_mtu = AtomicU16::new(0);
+
+    peripheral
+        .shared
+        .handle_connection_status_changed(attempt_id, &attempt_link_lost, true);
+    assert!(!peripheral.shared.is_connected());
+    assert!(!attempt_link_lost.load(Ordering::Acquire));
+
+    peripheral
+        .shared
+        .handle_connection_status_changed(attempt_id, &attempt_link_lost, false);
+    assert!(!peripheral.shared.is_connected());
+    assert!(attempt_link_lost.load(Ordering::Acquire));
+
+    let install_result =
+        peripheral
+            .shared
+            .try_activate_attempt(attempt_id, &attempt_link_lost, &attempt_mtu, || ());
+    assert!(matches!(install_result, Err(Error::NotConnected)));
+    assert!(!peripheral.shared.is_connected());
+    assert_eq!(
+        peripheral.shared.connection_state.lock().unwrap().active_id,
+        None
+    );
+
+    assert!(
+        timeout(Duration::from_millis(20), events.next())
+            .await
+            .is_err(),
+        "pre-install callbacks and rejected activation must not emit central events"
+    );
+}
+
+#[tokio::test]
+async fn stale_attempt_callbacks_are_ignored_after_activation_and_disconnect() {
+    let manager = Arc::new(AdapterManager::default());
+    let mut events = manager.event_stream();
+    let address = BDAddr::from([10, 20, 30, 40, 50, 60]);
+    let peripheral = Peripheral::new(Arc::downgrade(&manager), address);
+
+    let attempt1 = peripheral
+        .shared
+        .connection_state
+        .lock()
+        .unwrap()
+        .allocate_attempt_id();
+    let lost1 = AtomicBool::new(false);
+    let mtu1 = AtomicU16::new(0);
+    peripheral
+        .shared
+        .handle_max_pdu_size_changed(attempt1, &mtu1, 185);
+    assert_eq!(peripheral.mtu(), crate::api::DEFAULT_MTU_SIZE);
+
+    peripheral
+        .shared
+        .try_activate_attempt(attempt1, &lost1, &mtu1, || ())
+        .unwrap();
+    assert!(peripheral.shared.is_connected());
+    assert_eq!(peripheral.mtu(), 185);
+    assert!(matches!(
+        events.next().await,
+        Some(CentralEvent::DeviceConnected(id)) if id == address.into()
+    ));
+
+    let attempt2 = peripheral
+        .shared
+        .connection_state
+        .lock()
+        .unwrap()
+        .allocate_attempt_id();
+    let lost2 = AtomicBool::new(false);
+    let mtu2 = AtomicU16::new(0);
+    peripheral
+        .shared
+        .handle_max_pdu_size_changed(attempt2, &mtu2, 247);
+    assert_eq!(peripheral.mtu(), 185);
+
+    peripheral
+        .shared
+        .try_activate_attempt(attempt2, &lost2, &mtu2, || ())
+        .unwrap();
+    assert_eq!(peripheral.mtu(), 247);
+    assert!(matches!(
+        events.next().await,
+        Some(CentralEvent::DeviceConnected(id)) if id == address.into()
+    ));
+
+    let link_lost_rx = peripheral.shared.link_lost_gen.subscribe();
+    peripheral
+        .shared
+        .handle_connection_status_changed(attempt1, &lost1, false);
+    peripheral
+        .shared
+        .handle_max_pdu_size_changed(attempt1, &mtu1, 23);
+    assert!(peripheral.shared.is_connected());
+    assert_eq!(peripheral.mtu(), 247);
+    assert!(!link_lost_rx.has_changed().unwrap());
+
+    peripheral
+        .shared
+        .handle_max_pdu_size_changed(attempt2, &mtu2, 512);
+    assert_eq!(peripheral.mtu(), 512);
+
+    peripheral
+        .shared
+        .handle_connection_status_changed(attempt2, &lost2, false);
+    assert!(!peripheral.shared.is_connected());
+    assert!(link_lost_rx.has_changed().unwrap());
+    assert!(matches!(
+        events.next().await,
+        Some(CentralEvent::DeviceDisconnected(id)) if id == address.into()
+    ));
+
+    peripheral.disconnect().await.unwrap();
+    assert_eq!(
+        peripheral.shared.connection_state.lock().unwrap().active_id,
+        None
+    );
+    assert!(matches!(
+        events.next().await,
+        Some(CentralEvent::DeviceDisconnected(id)) if id == address.into()
+    ));
+
+    peripheral
+        .shared
+        .handle_connection_status_changed(attempt2, &lost2, false);
+    assert!(
+        timeout(Duration::from_millis(20), events.next())
+            .await
+            .is_err(),
+        "stale callback after disconnect must not emit another DeviceDisconnected"
+    );
+}
+
+#[tokio::test]
+async fn disconnect_cancels_in_flight_connect_watcher() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::default());
+    let mut disconnect_rx = peripheral.shared.disconnect_gen.subscribe();
+
+    peripheral.disconnect().await.unwrap();
+
+    assert!(disconnect_rx.has_changed().unwrap());
+    assert!(disconnect_rx.changed().await.is_ok());
+}
+
+#[tokio::test]
+async fn disconnect_ends_operation_holding_device_lock() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::default());
+    let operation = peripheral.until_link_lost(async {
+        let _device = peripheral.shared.device.lock().await;
+        pending::<Result<()>>().await
+    });
+
+    let (operation, disconnect) = timeout(Duration::from_secs(5), async {
+        tokio::join!(operation, peripheral.disconnect())
+    })
+    .await
+    .expect("disconnect() waited for the device lock");
+
+    assert!(matches!(operation, Err(Error::NotConnected)));
+    assert!(disconnect.is_ok());
+}
+
+#[tokio::test]
+async fn active_link_loss_cancels_until_link_lost_while_stale_attempt_does_not() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::default());
+    let (active_id, stale_id) = {
+        let mut state = peripheral.shared.connection_state.lock().unwrap();
+        (state.allocate_attempt_id(), state.allocate_attempt_id())
+    };
+    let active_lost = AtomicBool::new(false);
+    let stale_lost = AtomicBool::new(false);
+    let mtu = AtomicU16::new(0);
+    peripheral
+        .shared
+        .try_activate_attempt(active_id, &active_lost, &mtu, || ())
+        .unwrap();
+
+    let p = peripheral.clone();
+    let task = tokio::spawn(async move {
+        p.until_link_lost(async {
+            let _device = p.shared.device.lock().await;
+            pending::<Result<()>>().await
+        })
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    peripheral
+        .shared
+        .handle_connection_status_changed(stale_id, &stale_lost, false);
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+
+    peripheral
+        .shared
+        .handle_connection_status_changed(active_id, &active_lost, false);
+    let result = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("active link loss must cancel in-flight operation")
+        .unwrap();
+    assert!(matches!(result, Err(Error::NotConnected)));
+}
+
+#[tokio::test]
+async fn discover_services_returns_not_connected_when_disconnected() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::default());
+    assert!(matches!(
+        peripheral.discover_services().await,
+        Err(Error::NotConnected)
+    ));
 }

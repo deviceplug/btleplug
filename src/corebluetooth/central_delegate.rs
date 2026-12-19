@@ -1005,7 +1005,7 @@ fn peripheral_debug(peripheral: &CBPeripheral) -> String {
     let uuid = unsafe { peripheral.identifier() }.UUIDString();
     match unsafe { peripheral.name() } {
         Some(name) => {
-            format!("CBPeripheral({}, {})", name, uuid)
+            format!("CBPeripheral({:?}, {})", name.to_string(), uuid)
         }
         _ => {
             format!("CBPeripheral({})", uuid)

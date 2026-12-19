@@ -8,11 +8,14 @@ import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothStatusCodes;
+import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
@@ -379,7 +382,7 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    public Future<byte[]> read(UUID uuid) {
+    public Future<byte[]> read(UUID service, UUID uuid) {
         SimpleFuture<byte[]> future = new SimpleFuture<>();
         synchronized (this) {
             this.queueCommand(future, () -> {
@@ -388,7 +391,7 @@ class Peripheral {
                         throw new NotConnectedException();
                     }
 
-                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(uuid);
+                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(service, uuid);
                     this.setCommandCallback(new CommandCallback(future) {
                         @Override
                         public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
@@ -415,7 +418,7 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    public Future<Void> write(UUID uuid, byte[] data, int writeType) {
+    public Future<Void> write(UUID service, UUID uuid, byte[] data, int writeType) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
             this.queueCommand(future, () -> {
@@ -424,9 +427,7 @@ class Peripheral {
                         throw new NotConnectedException();
                     }
 
-                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(uuid);
-                    characteristic.setValue(data);
-                    characteristic.setWriteType(writeType);
+                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(service, uuid);
                     this.setCommandCallback(new CommandCallback(future) {
                         @Override
                         public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
@@ -443,7 +444,15 @@ class Peripheral {
                             });
                         }
                     });
-                    if (!this.gatt.writeCharacteristic(characteristic)) {
+                    characteristic.setWriteType(writeType);
+                    boolean started;
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        started = this.gatt.writeCharacteristic(characteristic, data, writeType) == BluetoothStatusCodes.SUCCESS;
+                    } else {
+                        characteristic.setValue(data);
+                        started = this.gatt.writeCharacteristic(characteristic);
+                    }
+                    if (!started) {
                         throw new RuntimeException("Unable to write characteristic");
                     }
                 });
@@ -484,7 +493,7 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    public Future<Void> setCharacteristicNotification(UUID uuid, boolean enable) {
+    public Future<Void> setCharacteristicNotification(UUID service, UUID uuid, boolean enable) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
             this.queueCommand(future, () -> {
@@ -493,7 +502,7 @@ class Peripheral {
                         throw new NotConnectedException();
                     }
 
-                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(uuid);
+                    BluetoothGattCharacteristic characteristic = this.getCharacteristicByUuid(service, uuid);
                     if (!this.gatt.setCharacteristicNotification(characteristic, enable)) {
                         throw new RuntimeException("Unable to set characteristic notification");
                     }
@@ -537,13 +546,14 @@ class Peripheral {
     public Stream<BluetoothGattCharacteristic> getNotifications() {
         QueueStream<BluetoothGattCharacteristic> stream = new QueueStream<>();
         synchronized (this) {
+            this.notificationStreams.removeIf(ref -> ref.get() == null);
             this.notificationStreams.add(new WeakReference<>(stream));
         }
         return stream;
     }
 
     @SuppressLint("MissingPermission")
-    public Future<byte[]> readDescriptor(UUID characteristic, UUID uuid) {
+    public Future<byte[]> readDescriptor(UUID service, UUID characteristic, UUID uuid) {
         SimpleFuture<byte[]> future = new SimpleFuture<>();
         synchronized (this) {
             this.queueCommand(future, () -> {
@@ -552,7 +562,7 @@ class Peripheral {
                         throw new NotConnectedException();
                     }
 
-                    BluetoothGattDescriptor descriptor = this.getDescriptorByUuid(characteristic, uuid);
+                    BluetoothGattDescriptor descriptor = this.getDescriptorByUuid(service, characteristic, uuid);
                     this.setCommandCallback(new CommandCallback(future) {
                         @Override
                         public void onDescriptorRead(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
@@ -579,7 +589,7 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    public Future<Void> writeDescriptor(UUID characteristic, UUID uuid, byte[] data) {
+    public Future<Void> writeDescriptor(UUID service, UUID characteristic, UUID uuid, byte[] data) {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
             this.queueCommand(future, () -> {
@@ -588,7 +598,7 @@ class Peripheral {
                         throw new NotConnectedException();
                     }
 
-                    BluetoothGattDescriptor descriptor = this.getDescriptorByUuid(characteristic, uuid);
+                    BluetoothGattDescriptor descriptor = this.getDescriptorByUuid(service, characteristic, uuid);
                     descriptor.setValue(data);
                     this.setCommandCallback(new CommandCallback(future) {
                         @Override
@@ -645,19 +655,21 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    private List<BluetoothGattCharacteristic> getCharacteristics() {
+    private List<BluetoothGattCharacteristic> getCharacteristics(UUID serviceUuid) {
         List<BluetoothGattCharacteristic> result = new ArrayList<>();
         if (this.gatt != null) {
             for (BluetoothGattService service : this.gatt.getServices()) {
-                result.addAll(service.getCharacteristics());
+                if (service.getUuid().equals(serviceUuid)) {
+                    result.addAll(service.getCharacteristics());
+                }
             }
         }
         return result;
     }
 
     @SuppressLint("MissingPermission")
-    private BluetoothGattCharacteristic getCharacteristicByUuid(UUID uuid) {
-        for (BluetoothGattCharacteristic characteristic : this.getCharacteristics()) {
+    private BluetoothGattCharacteristic getCharacteristicByUuid(UUID serviceUuid, UUID uuid) {
+        for (BluetoothGattCharacteristic characteristic : this.getCharacteristics(serviceUuid)) {
             if (characteristic.getUuid().equals(uuid)) {
                 return characteristic;
             }
@@ -667,8 +679,8 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    private BluetoothGattDescriptor getDescriptorByUuid(UUID characteristicUuid, UUID uuid) {
-        BluetoothGattCharacteristic characteristic = getCharacteristicByUuid(characteristicUuid);
+    private BluetoothGattDescriptor getDescriptorByUuid(UUID serviceUuid, UUID characteristicUuid, UUID uuid) {
+        BluetoothGattCharacteristic characteristic = getCharacteristicByUuid(serviceUuid, characteristicUuid);
         for (BluetoothGattDescriptor descriptor : characteristic.getDescriptors()) {
             if (descriptor.getUuid().equals(uuid)) {
                 return descriptor;
@@ -841,13 +853,32 @@ class Peripheral {
 
         @Override
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
-            BluetoothGattCharacteristic characteristic2 = new BluetoothGattCharacteristic(characteristic.getUuid(), characteristic.getProperties(), characteristic.getPermissions());
-            characteristic2.setValue(characteristic.getValue());
+            this.onCharacteristicChanged(gatt, characteristic, characteristic.getValue());
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value) {
+            BluetoothGattCharacteristic characteristic2 = new BluetoothGattCharacteristic(
+                    characteristic.getUuid(),
+                    characteristic.getProperties(),
+                    characteristic.getPermissions());
+            characteristic2.setValue(value);
+            BluetoothGattService svc = characteristic.getService();
+            if (svc != null && svc.getUuid() != null) {
+                BluetoothGattService service2 = new BluetoothGattService(
+                        svc.getUuid(),
+                        BluetoothGattService.SERVICE_TYPE_PRIMARY);
+                service2.addCharacteristic(characteristic2);
+            }
             synchronized (Peripheral.this) {
-                for (WeakReference<QueueStream<BluetoothGattCharacteristic>> ref : Peripheral.this.notificationStreams) {
-                    QueueStream<BluetoothGattCharacteristic> stream = ref.get();
+                Iterator<WeakReference<QueueStream<BluetoothGattCharacteristic>>> it =
+                        Peripheral.this.notificationStreams.iterator();
+                while (it.hasNext()) {
+                    QueueStream<BluetoothGattCharacteristic> stream = it.next().get();
                     if (stream != null) {
                         stream.add(characteristic2);
+                    } else {
+                        it.remove();
                     }
                 }
             }

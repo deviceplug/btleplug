@@ -80,6 +80,16 @@ impl<'local> JPeripheral<'local> {
         env.cast_local::<JFuture>(raw)
     }
 
+    pub fn cancel_connect(&self, env: &mut Env<'local>, future: &JObject<'local>) -> Result<()> {
+        env.call_method(
+            self,
+            jni_str!("cancelConnect"),
+            jni_sig!("(Lio/github/gedgygedgy/rust/future/Future;)V"),
+            &[future.into()],
+        )?;
+        Ok(())
+    }
+
     pub fn disconnect(&self, env: &mut Env<'local>) -> Result<JFuture<'local>> {
         let raw = env
             .call_method(

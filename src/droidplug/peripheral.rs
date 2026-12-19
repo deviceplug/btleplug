@@ -214,6 +214,42 @@ impl Debug for Peripheral {
     }
 }
 
+struct PendingConnect<'a> {
+    peripheral: &'a Peripheral,
+    future: Option<Global<JObject<'static>>>,
+}
+
+impl<'a> PendingConnect<'a> {
+    fn new(peripheral: &'a Peripheral) -> Self {
+        Self {
+            peripheral,
+            future: None,
+        }
+    }
+
+    fn set_future(&mut self, future: Global<JObject<'static>>) {
+        self.future = Some(future);
+    }
+
+    fn disarm(&mut self) {
+        self.future = None;
+    }
+}
+
+impl Drop for PendingConnect<'_> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            let result = self.peripheral.with_obj(|env, obj| {
+                let local_future = env.new_local_ref(future.as_obj())?;
+                Ok(obj.cancel_connect(env, &local_future)?)
+            });
+            if let Err(e) = result {
+                log::warn!("Failed to cancel abandoned connect: {:?}", e);
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl api::Peripheral for Peripheral {
     fn id(&self) -> PeripheralId {
@@ -246,13 +282,20 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
+        let mut pending_connect = PendingConnect::new(self);
         {
             let future = self.with_obj(|env, obj| {
                 let future = obj.connect(env)?;
-                Ok(JSendFuture::new(env, &future)?)
+                let send_future = JSendFuture::new(env, &future)?;
+                pending_connect.set_future(env.new_global_ref(&*future)?);
+                Ok(send_future)
             })?;
             let result_ref = future.await?;
-            self.with_obj(|env, _obj| get_poll_result(env, &result_ref).map(|_| {}))?;
+            if let Err(e) = self.with_obj(|env, _obj| get_poll_result(env, &result_ref).map(|_| {}))
+            {
+                pending_connect.disarm();
+                return Err(e);
+            }
         }
         // Query the system-cached device name and update local_name
         self.with_obj(|env, obj| -> std::result::Result<(), Error> {
@@ -281,6 +324,7 @@ impl api::Peripheral for Peripheral {
                 Ok(())
             })?;
         }
+        pending_connect.disarm();
         Ok(())
     }
 

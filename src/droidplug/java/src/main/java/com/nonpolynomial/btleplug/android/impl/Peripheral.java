@@ -19,6 +19,7 @@ import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import io.github.gedgygedgy.rust.future.Future;
@@ -74,6 +75,10 @@ class Peripheral {
     private boolean executingCommand = false;
     private boolean drainingQueue = false;
     private CommandCallback commandCallback;
+    private ConnectFuture activeConnect = null;
+    private ScheduledFuture<?> pendingConnectRetry = null;
+    private int connectionGeneration = 0;
+    private boolean connectionShared = false;
 
     public Peripheral(Adapter adapter, String address) {
         BluetoothAdapter bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
@@ -85,13 +90,89 @@ class Peripheral {
         this.callback = new Callback();
     }
 
+    private static final class ConnectFuture extends SimpleFuture<Void> {
+        // Non-zero when this connect() established the current link or inherited ownership of it.
+        // Always accessed while holding Peripheral.this.
+        int establishedGeneration = 0;
+        int inheritedGeneration = 0;
+
+        int takeOwnedGeneration() {
+            int gen = this.establishedGeneration != 0
+                    ? this.establishedGeneration
+                    : this.inheritedGeneration;
+            this.establishedGeneration = 0;
+            this.inheritedGeneration = 0;
+            return gen;
+        }
+    }
+
     @SuppressLint("MissingPermission")
     public Future<Void> connect() {
-        SimpleFuture<Void> future = new SimpleFuture<>();
+        ConnectFuture future = new ConnectFuture();
         synchronized (this) {
             this.queueCommand(future, () -> this.attemptConnect(future, 0));
         }
         return future;
+    }
+
+    @SuppressLint("MissingPermission")
+    public synchronized void cancelConnect(Future<Void> future) {
+        if (!(future instanceof ConnectFuture)) {
+            return;
+        }
+        ConnectFuture connect = (ConnectFuture) future;
+        connect.cancel();
+        if (this.activeConnect == connect) {
+            this.abortActiveConnect();
+            return;
+        }
+        int ownedGeneration = connect.takeOwnedGeneration();
+        if (ownedGeneration != 0
+                && ownedGeneration == this.connectionGeneration
+                && this.connected
+                && !this.connectionShared
+                && !this.handoffOwnershipToQueuedConnect(ownedGeneration)) {
+            this.disconnect();
+            return;
+        }
+        this.commandQueue.removeIf(Command::isWithdrawn);
+    }
+
+    private boolean handoffOwnershipToQueuedConnect(int generation) {
+        for (Command cmd : this.commandQueue) {
+            if (cmd.future instanceof ConnectFuture && !cmd.isWithdrawn()) {
+                ConnectFuture nextConnect = (ConnectFuture) cmd.future;
+                nextConnect.inheritedGeneration = generation;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void abortActiveConnect() {
+        ConnectFuture connectFuture = this.activeConnect;
+        this.activeConnect = null;
+        if (this.pendingConnectRetry != null) {
+            this.pendingConnectRetry.cancel(false);
+            this.pendingConnectRetry = null;
+        }
+        BluetoothGatt gattToClose = this.gatt;
+        this.gatt = null;
+        try {
+            if (gattToClose != null) {
+                try {
+                    gattToClose.disconnect();
+                } finally {
+                    gattToClose.close();
+                }
+            }
+        } catch (Throwable ex) {
+            Log.e(TAG, "Error closing BluetoothGatt while cancelling connect", ex);
+        } finally {
+            connectFuture.wakeWithThrowable(new NotConnectedException());
+            this.runNextCommand();
+        }
     }
 
     /**
@@ -112,8 +193,26 @@ class Peripheral {
     }
 
     @SuppressLint("MissingPermission")
-    private void attemptConnect(SimpleFuture<Void> future, int attempt) {
+    private void attemptConnect(ConnectFuture future, int attempt) {
         this.asyncWithFuture(future, () -> {
+            if (future.isCancelled()) {
+                throw new NotConnectedException();
+            }
+
+            if (this.connected) {
+                if (future.inheritedGeneration != 0
+                        && future.inheritedGeneration == this.connectionGeneration) {
+                    future.establishedGeneration = future.inheritedGeneration;
+                    future.inheritedGeneration = 0;
+                } else {
+                    this.connectionShared = true;
+                }
+                Peripheral.this.wakeCommand(future, null);
+                return;
+            }
+
+            this.activeConnect = future;
+            this.pendingConnectRetry = null;
             long attemptStartMs = SystemClock.elapsedRealtime();
             CommandCallback callback = new CommandCallback(future) {
                 @Override
@@ -122,15 +221,17 @@ class Peripheral {
                         if (status != BluetoothGatt.GATT_SUCCESS) {
                             long attemptElapsedMs = SystemClock.elapsedRealtime() - attemptStartMs;
                             if (newState == BluetoothGatt.STATE_DISCONNECTED
+                                    && !future.isCancelled()
                                     && Peripheral.shouldRetryConnect(status, attempt, attemptElapsedMs)) {
                                 Peripheral.this.commandCallback = null;
                                 Peripheral.this.suppressDisconnectNotification = true;
-                                // Not kept: nothing here needs to cancel a pending retry, and a
-                                // pending retry already holds a reference to this Peripheral via
-                                // the closure, keeping it alive until it runs.
-                                RETRY_EXECUTOR.schedule(() -> {
+                                Peripheral.this.pendingConnectRetry = RETRY_EXECUTOR.schedule(() -> {
                                     Peripheral.this.dispatchToCommandCallback("connectRetry", () -> {
                                         synchronized (Peripheral.this) {
+                                            if (Peripheral.this.activeConnect != future || future.isCancelled()) {
+                                                return;
+                                            }
+                                            Peripheral.this.pendingConnectRetry = null;
                                             Peripheral.this.attemptConnect(future, attempt + 1);
                                         }
                                     });
@@ -147,24 +248,26 @@ class Peripheral {
                         }
 
                         if (newState == BluetoothGatt.STATE_CONNECTED) {
+                            Peripheral.this.connectionGeneration++;
+                            Peripheral.this.connectionShared = false;
+                            future.establishedGeneration = Peripheral.this.connectionGeneration;
                             Peripheral.this.wakeCommand(future, null);
+                        } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                            Peripheral.this.connected = false;
+                            throw new NotConnectedException();
                         }
                     });
                 }
             };
 
-            if (this.connected) {
-                Peripheral.this.wakeCommand(future, null);
-            } else {
-                try {
-                    this.setCommandCallback(callback);
-                    this.gatt = this.device.connectGatt(null, false, this.callback);
-                    if (this.gatt == null) {
-                        throw new NotConnectedException();
-                    }
-                } catch (SecurityException ex) {
-                    throw new PermissionDeniedException(ex);
+            try {
+                this.setCommandCallback(callback);
+                this.gatt = this.device.connectGatt(null, false, this.callback);
+                if (this.gatt == null) {
+                    throw new NotConnectedException();
                 }
+            } catch (SecurityException ex) {
+                throw new PermissionDeniedException(ex);
             }
         });
     }
@@ -173,6 +276,18 @@ class Peripheral {
     public Future<Void> disconnect() {
         SimpleFuture<Void> future = new SimpleFuture<>();
         synchronized (this) {
+            if (this.executingCommand) {
+                if (this.connected && this.gatt != null) {
+                    try {
+                        this.gatt.disconnect();
+                    } catch (Throwable ex) {
+                        future.wakeWithThrowable(ex);
+                        return future;
+                    }
+                } else if (this.activeConnect != null) {
+                    this.abortActiveConnect();
+                }
+            }
             // Queued without its future so it is never withdrawn if the caller stops awaiting.
             this.queueCommand(null, () -> {
                 this.asyncWithFuture(future, () -> {
@@ -596,6 +711,11 @@ class Peripheral {
     private void runNextCommand() {
         assert this.executingCommand;
         this.commandCallback = null;
+        this.activeConnect = null;
+        if (this.pendingConnectRetry != null) {
+            this.pendingConnectRetry.cancel(false);
+            this.pendingConnectRetry = null;
+        }
         this.executingCommand = false;
         if (this.drainingQueue) {
             return;
@@ -660,6 +780,7 @@ class Peripheral {
                         break;
                     case BluetoothGatt.STATE_DISCONNECTED:
                         Peripheral.this.connected = false;
+                        Peripheral.this.connectionShared = false;
                         Peripheral.this.dispatchToCommandCallback("onConnectionStateChange", () -> gatt.close());
                         Peripheral.this.gatt = null;
                         break;

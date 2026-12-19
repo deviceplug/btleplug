@@ -1,4 +1,5 @@
 use super::peripheral::{Peripheral, PeripheralId};
+use super::session_state::SessionState;
 use crate::api::{
     self, BDAddr, Central, CentralEvent, CentralState, RetrievePeripheralsOptions, ScanFilter,
 };
@@ -15,12 +16,17 @@ use std::pin::Pin;
 #[derive(Clone, Debug)]
 pub struct Adapter {
     session: BluetoothSession,
+    state: SessionState,
     adapter: AdapterId,
 }
 
 impl Adapter {
-    pub(crate) fn new(session: BluetoothSession, adapter: AdapterId) -> Self {
-        Self { session, adapter }
+    pub(crate) fn new(session: BluetoothSession, state: SessionState, adapter: AdapterId) -> Self {
+        Self {
+            session,
+            state,
+            adapter,
+        }
     }
 }
 
@@ -113,7 +119,7 @@ impl Central for Adapter {
         let devices = self.session.get_devices_on_adapter(&self.adapter).await?;
         Ok(devices
             .into_iter()
-            .map(|device| Peripheral::new(self.session.clone(), device))
+            .map(|device| Peripheral::new(self.session.clone(), self.state.clone(), device))
             .collect())
     }
 
@@ -129,7 +135,7 @@ impl Central for Adapter {
 
         Ok(devices
             .into_iter()
-            .map(|device| Peripheral::new(self.session.clone(), device))
+            .map(|device| Peripheral::new(self.session.clone(), self.state.clone(), device))
             .collect())
     }
 
@@ -141,7 +147,11 @@ impl Central for Adapter {
                 e.into()
             }
         })?;
-        Ok(Peripheral::new(self.session.clone(), device))
+        Ok(Peripheral::new(
+            self.session.clone(),
+            self.state.clone(),
+            device,
+        ))
     }
 
     async fn add_peripheral(&self, _address: &PeripheralId) -> Result<Peripheral> {

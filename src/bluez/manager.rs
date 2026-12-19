@@ -1,4 +1,5 @@
 use super::adapter::Adapter;
+use super::session_state::SessionState;
 use crate::{Result, api};
 use async_trait::async_trait;
 use bluez_async::BluetoothSession;
@@ -7,12 +8,16 @@ use bluez_async::BluetoothSession;
 #[derive(Clone, Debug)]
 pub struct Manager {
     session: BluetoothSession,
+    state: SessionState,
 }
 
 impl Manager {
     pub async fn new() -> Result<Self> {
         let (_, session) = BluetoothSession::new().await?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            state: SessionState::new(),
+        })
     }
 }
 
@@ -24,7 +29,7 @@ impl api::Manager for Manager {
         let adapters = self.session.get_adapters().await?;
         Ok(adapters
             .into_iter()
-            .map(|adapter| Adapter::new(self.session.clone(), adapter.id))
+            .map(|adapter| Adapter::new(self.session.clone(), self.state.clone(), adapter.id))
             .collect())
     }
 }

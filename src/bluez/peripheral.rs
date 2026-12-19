@@ -1,11 +1,12 @@
+use super::session_state::SessionState;
 use async_trait::async_trait;
 use bluez_async::{
     BluetoothError, BluetoothEvent, BluetoothSession, CharacteristicEvent, CharacteristicFlags,
     CharacteristicId, CharacteristicInfo, DescriptorInfo, DeviceId, DeviceInfo, MacAddress,
     ServiceInfo, WriteOptions,
 };
-use futures::future::{join_all, ready};
-use futures::stream::{Stream, StreamExt};
+use futures::future::ready;
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serde")]
@@ -22,6 +23,9 @@ use crate::api::{
     Service, ValueNotification, WriteType,
 };
 use crate::{Error, Result};
+
+/// Maximum number of concurrent `get_descriptors()` D-Bus calls per `discover_services()` call.
+const MAX_CONCURRENT_DESCRIPTOR_LOOKUPS: usize = 8;
 
 #[derive(Clone, Debug)]
 struct CharacteristicInternal {
@@ -59,6 +63,7 @@ impl Display for PeripheralId {
 #[derive(Clone, Debug)]
 pub struct Peripheral {
     session: BluetoothSession,
+    state: SessionState,
     device: DeviceId,
     mac_address: BDAddr,
     services: Arc<Mutex<HashMap<Uuid, ServiceInternal>>>,
@@ -88,9 +93,10 @@ fn get_characteristic<'a>(
 }
 
 impl Peripheral {
-    pub(crate) fn new(session: BluetoothSession, device: DeviceInfo) -> Self {
+    pub(crate) fn new(session: BluetoothSession, state: SessionState, device: DeviceInfo) -> Self {
         Peripheral {
             session,
+            state,
             device: device.id,
             mac_address: device.mac_address.into(),
             services: Arc::new(Mutex::new(HashMap::new())),
@@ -194,7 +200,7 @@ impl api::Peripheral for Peripheral {
         let services = self.session.get_services(&self.device).await?;
         for service in services {
             let characteristics = self.session.get_characteristics(&service.id).await?;
-            let characteristics = join_all(
+            let characteristics: Vec<_> = stream::iter(
                 characteristics
                     .into_iter()
                     .fold(
@@ -206,21 +212,22 @@ impl api::Peripheral for Peripheral {
                             map
                         },
                     )
-                    .into_iter()
-                    .map(|mapped_characteristic| async {
-                        let characteristic = mapped_characteristic.1;
+                    .into_values()
+                    .map(|characteristic| async move {
+                        let _permit = self.state.acquire_descriptor_lookup_permit().await;
                         let descriptors = self
                             .session
                             .get_descriptors(&characteristic.id)
-                            .await
-                            .unwrap_or(Vec::new())
+                            .await?
                             .into_iter()
                             .map(|descriptor| (descriptor.uuid, descriptor))
                             .collect();
-                        CharacteristicInternal::new(characteristic, descriptors)
+                        Ok::<_, Error>(CharacteristicInternal::new(characteristic, descriptors))
                     }),
             )
-            .await;
+            .buffer_unordered(MAX_CONCURRENT_DESCRIPTOR_LOOKUPS)
+            .try_collect()
+            .await?;
             // A device may expose several services with the same UUID.
             // Inserting by UUID would keep only the one BlueZ listed last and
             // lose the characteristics of the others, so merge them under the

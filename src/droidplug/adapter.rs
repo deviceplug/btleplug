@@ -90,11 +90,8 @@ impl Adapter {
         if let Some(existing) = self.manager.peripheral(&PeripheralId(address)) {
             return Ok(existing);
         }
-        jvm()?.attach_current_thread(|env| {
-            let local_adapter = env.new_local_ref(self.internal.as_obj())?;
-            let peripheral = Peripheral::new(env, local_adapter, address)?;
-            Ok(self.manager.add_peripheral(peripheral))
-        })
+        let peripheral = Peripheral::new(self.internal.clone(), address);
+        Ok(self.manager.add_peripheral(peripheral))
     }
 
     fn report_properties(

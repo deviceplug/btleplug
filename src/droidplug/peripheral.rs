@@ -23,6 +23,7 @@ use jni::{
     Env, jni_sig, jni_str,
     objects::{Global, JObject, JString, JThrowable, JValue},
 };
+use once_cell::sync::OnceCell;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serde")]
@@ -145,25 +146,25 @@ struct PeripheralShared {
 #[derive(Clone)]
 pub struct Peripheral {
     addr: BDAddr,
-    internal: Arc<Global<JObject<'static>>>,
+    adapter: Arc<Global<JObject<'static>>>,
+    internal: Arc<OnceCell<Global<JObject<'static>>>>,
     shared: Arc<Mutex<PeripheralShared>>,
     mtu: Arc<AtomicU16>,
 }
 
 impl Peripheral {
-    pub(crate) fn new<'a>(env: &mut Env<'a>, adapter: JObject<'a>, addr: BDAddr) -> Result<Self> {
-        let obj = JPeripheral::create(env, adapter, addr)?;
-        let internal = Arc::new(env.new_global_ref(&*obj)?);
-        Ok(Self {
+    pub(crate) fn new(adapter: Arc<Global<JObject<'static>>>, addr: BDAddr) -> Self {
+        Self {
             addr,
-            internal,
+            adapter,
+            internal: Arc::new(OnceCell::new()),
             shared: Arc::new(Mutex::new(PeripheralShared {
                 services: BTreeSet::new(),
                 characteristics: BTreeSet::new(),
                 properties: None,
             })),
             mtu: Arc::new(AtomicU16::new(crate::api::DEFAULT_MTU_SIZE)),
-        })
+        }
     }
 
     pub(crate) fn report_properties(&self, properties: PeripheralProperties) {
@@ -176,7 +177,12 @@ impl Peripheral {
         f: impl for<'env> FnOnce(&mut Env<'env>, &JPeripheral<'env>) -> Result<T>,
     ) -> Result<T> {
         jvm()?.attach_current_thread(|env| {
-            let local_obj = env.new_local_ref(self.internal.as_obj())?;
+            let internal = self.internal.get_or_try_init(|| -> Result<_> {
+                let adapter = env.new_local_ref(self.adapter.as_obj())?;
+                let obj = JPeripheral::create(env, adapter, self.addr)?;
+                Ok(env.new_global_ref(&*obj)?)
+            })?;
+            let local_obj = env.new_local_ref(internal.as_obj())?;
             let obj = env.cast_local::<JPeripheral>(local_obj)?;
             f(env, &obj)
         })
@@ -199,7 +205,9 @@ impl Peripheral {
 
 impl Debug for Peripheral {
     fn fmt(&self, fmt: &mut Formatter) -> std::result::Result<(), std::fmt::Error> {
-        write!(fmt, "{:?}", self.internal.as_obj())
+        fmt.debug_struct("Peripheral")
+            .field("addr", &self.addr)
+            .finish()
     }
 }
 
@@ -228,6 +236,9 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn is_connected(&self) -> Result<bool> {
+        if self.internal.get().is_none() {
+            return Ok(false);
+        }
         self.with_obj(|env, obj| Ok(obj.is_connected(env)?))
     }
 
@@ -271,6 +282,9 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn disconnect(&self) -> Result<()> {
+        if self.internal.get().is_none() {
+            return Ok(());
+        }
         let future = self.with_obj(|env, obj| {
             let future = obj.disconnect(env)?;
             Ok(JSendFuture::new(env, &future)?)
@@ -483,6 +497,9 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connection_parameters(&self) -> Result<Option<ConnectionParameters>> {
+        if self.internal.get().is_none() {
+            return Ok(None);
+        }
         self.with_obj(|env, obj| {
             obj.get_connection_parameters(env)
                 .map_err(|e| Error::Other(format!("{:?}", e).into()))

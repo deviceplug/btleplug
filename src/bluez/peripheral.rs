@@ -69,6 +69,11 @@ impl DiscoveredServices {
             characteristic_uuids,
         }
     }
+
+    fn clear(&mut self) {
+        self.services.clear();
+        self.characteristic_uuids.clear();
+    }
 }
 
 #[cfg_attr(
@@ -159,6 +164,11 @@ impl Peripheral {
     async fn device_info(&self) -> Result<DeviceInfo> {
         Ok(self.session.get_device_info(&self.device).await?)
     }
+
+    fn clear_discovered_services(&self) -> Result<()> {
+        self.services.write().map_err(Into::<Error>::into)?.clear();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -214,11 +224,15 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
+        if !self.is_connected().await? {
+            self.clear_discovered_services()?;
+        }
         self.session.connect(&self.device).await?;
         Ok(())
     }
 
     async fn disconnect(&self) -> Result<()> {
+        self.clear_discovered_services()?;
         self.session.disconnect(&self.device).await?;
         Ok(())
     }
@@ -550,6 +564,27 @@ mod tests {
         );
         assert_eq!(
             value_notification(value_event(&foreign), &device_id, &services),
+            None
+        );
+    }
+
+    #[test]
+    fn clearing_discovered_services_drops_notification_index() {
+        let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let device_id = known.service().device();
+        let uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+        let services = RwLock::new(DiscoveredServices {
+            services: HashMap::new(),
+            characteristic_uuids: HashMap::from([(known.clone(), (uuid, service_uuid))]),
+        });
+
+        assert!(value_notification(value_event(&known), &device_id, &services).is_some());
+        services.write().unwrap().clear();
+        assert!(services.read().unwrap().services.is_empty());
+        assert!(services.read().unwrap().characteristic_uuids.is_empty());
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &services),
             None
         );
     }

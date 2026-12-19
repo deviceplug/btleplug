@@ -76,6 +76,7 @@ struct Shared {
     properties: Mutex<PeripheralProperties>,
     message_sender: Sender<CoreBluetoothMessage>,
     mtu: AtomicU16,
+    event_loop: Mutex<Option<task::JoinHandle<()>>>,
     // We're not actually holding a peripheral object here, that's held out in
     // the objc thread. We'll just communicate with it through our
     // receiver/sender pair.
@@ -106,19 +107,7 @@ impl Peripheral {
     ) -> Self {
         // Since we're building the object, we have an active advertisement.
         // Build properties now.
-        let properties = Mutex::from(PeripheralProperties {
-            address: BDAddr::default(),
-            address_type: None,
-            local_name,
-            advertisement_name,
-            appearance: None,
-            tx_power_level: None,
-            rssi: None,
-            manufacturer_data: HashMap::new(),
-            service_data: HashMap::new(),
-            services: Vec::new(),
-            class: None,
-        });
+        let properties = Mutex::from(initial_properties(local_name, advertisement_name));
         let (notifications_channel, _) = broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY);
 
         let shared = Arc::new(Shared {
@@ -129,11 +118,52 @@ impl Peripheral {
             uuid,
             message_sender,
             mtu: AtomicU16::new(crate::api::DEFAULT_MTU_SIZE),
+            event_loop: Mutex::new(None),
         });
-        let shared_clone = shared.clone();
-        task::spawn(async move {
+        let peripheral = Self {
+            shared,
+            keep_alive: None,
+        };
+        peripheral.spawn_event_loop(event_receiver);
+        peripheral
+    }
+
+    /// Reattaches a still-held peripheral to the event channel of its rediscovered
+    /// CoreBluetooth device so existing handles and notification streams keep working
+    /// across disconnects.
+    ///
+    /// This calls tokio::task::spawn, so it must be called from the context of a Tokio Runtime.
+    pub(super) fn reattach(
+        &self,
+        local_name: Option<String>,
+        advertisement_name: Option<String>,
+        event_receiver: Receiver<PeripheralEventInternal>,
+    ) {
+        if let Ok(mut event_loop) = self.shared.event_loop.lock()
+            && let Some(previous) = event_loop.take()
+        {
+            previous.abort();
+        }
+        if let Ok(mut properties) = self.shared.properties.lock() {
+            *properties = initial_properties(local_name, advertisement_name);
+        }
+        if let Ok(mut services) = self.shared.services.lock() {
+            services.clear();
+        }
+        self.shared
+            .mtu
+            .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
+        self.spawn_event_loop(event_receiver);
+    }
+
+    pub(super) fn downgrade(&self) -> WeakPeripheral {
+        WeakPeripheral(Arc::downgrade(&self.shared))
+    }
+
+    fn spawn_event_loop(&self, event_receiver: Receiver<PeripheralEventInternal>) {
+        let shared = self.shared.clone();
+        let handle = task::spawn(async move {
             let mut event_receiver = event_receiver;
-            let shared = shared_clone;
 
             loop {
                 match event_receiver.next().await {
@@ -210,9 +240,10 @@ impl Peripheral {
                 }
             }
         });
-        Self {
-            shared,
-            keep_alive: None,
+        if let Ok(mut event_loop) = self.shared.event_loop.lock()
+            && let Some(previous) = event_loop.replace(handle)
+        {
+            previous.abort();
         }
     }
 
@@ -239,6 +270,41 @@ impl Peripheral {
                 advertisement_name,
             );
         }
+    }
+}
+
+/// A [`Peripheral`] the adapter no longer tracks, but which the application may still hold.
+pub(super) struct WeakPeripheral(Weak<Shared>);
+
+impl WeakPeripheral {
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub(super) fn upgrade(&self) -> Option<Peripheral> {
+        self.0.upgrade().map(|shared| Peripheral {
+            shared,
+            keep_alive: None,
+        })
+    }
+}
+
+fn initial_properties(
+    local_name: Option<String>,
+    advertisement_name: Option<String>,
+) -> PeripheralProperties {
+    PeripheralProperties {
+        address: BDAddr::default(),
+        address_type: None,
+        local_name,
+        advertisement_name,
+        appearance: None,
+        tx_power_level: None,
+        rssi: None,
+        manufacturer_data: HashMap::new(),
+        service_data: HashMap::new(),
+        services: Vec::new(),
+        class: None,
     }
 }
 
@@ -736,6 +802,83 @@ mod tests {
         .await
         .expect("the last advertisement was not merged");
         assert!(service_data.len() <= MAX_ADVERTISEMENT_DATA_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn notification_stream_survives_reattach() {
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let service_uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+        let characteristic_uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+        let (message_sender, _message_receiver) = mpsc::channel(1);
+        let (mut old_event_sender, event_receiver) = mpsc::channel(4);
+        let peripheral = Peripheral::new(
+            Uuid::from_u128(0x12345678_1234_5678_1234_567812345678),
+            Some("Before".to_string()),
+            None,
+            Weak::<AdapterManager<Peripheral>>::new(),
+            event_receiver,
+            message_sender,
+        );
+        let detached = peripheral.downgrade();
+        let mut notifications = api::Peripheral::notifications(&peripheral).await.unwrap();
+
+        let notification = |value: u8| {
+            PeripheralEventInternal::Notification(characteristic_uuid, service_uuid, vec![value])
+        };
+
+        old_event_sender.send(notification(1)).await.unwrap();
+        let received = tokio::time::timeout(TIMEOUT, notifications.next())
+            .await
+            .expect("notification was not delivered")
+            .expect("notification stream ended");
+        assert_eq!(received.value, vec![1]);
+
+        // Reattach while old_event_sender is still open: reattach must abort the old loop
+        // so stale events cannot clobber freshly reset properties.
+        let (mut new_event_sender, new_event_receiver) = mpsc::channel(4);
+        let held = detached.upgrade().expect("the peripheral is still held");
+        assert!(held.keep_alive.is_none());
+        held.reattach(Some("After".to_string()), None, new_event_receiver);
+        drop(held);
+
+        let _ = old_event_sender
+            .send(PeripheralEventInternal::ManufacturerData(
+                0x004c,
+                vec![9],
+                -50,
+            ))
+            .await;
+        drop(old_event_sender);
+
+        new_event_sender.send(notification(2)).await.unwrap();
+        let received = tokio::time::timeout(TIMEOUT, notifications.next())
+            .await
+            .expect("notification was not delivered after reattaching")
+            .expect("notification stream ended");
+        assert_eq!(received.value, vec![2]);
+
+        let properties = api::Peripheral::properties(&peripheral)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(properties.local_name.as_deref(), Some("After"));
+        assert!(properties.manufacturer_data.is_empty());
+
+        // Dropping the peripheral and closing the new event channel drops Shared cleanly.
+        drop((peripheral, notifications));
+        drop(new_event_sender);
+        tokio::time::timeout(TIMEOUT, async {
+            while detached.is_alive() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a dropped peripheral was kept alive");
+        assert!(detached.upgrade().is_none());
     }
 }
 

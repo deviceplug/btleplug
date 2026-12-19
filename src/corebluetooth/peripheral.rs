@@ -7,7 +7,8 @@
 
 use super::adapter::{KeepAlive, keep_alive_stream};
 use super::internal::{
-    CoreBluetoothMessage, CoreBluetoothReply, CoreBluetoothReplyFuture, PeripheralEventInternal,
+    CoreBluetoothMessage, CoreBluetoothReply, CoreBluetoothReplyFuture,
+    CoreBluetoothReplyStateShared, PeripheralEventInternal,
 };
 use crate::{
     Error, Result,
@@ -530,6 +531,66 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn dropping_connect_future_sends_cancel_connect_for_its_waiter() {
+        use futures::channel::mpsc;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let peripheral_uuid = Uuid::from_u128(0x12345678_1234_5678_1234_567812345678);
+        let (message_sender, mut message_receiver) = mpsc::channel(4);
+        let (_event_sender, event_receiver) = mpsc::channel(1);
+        let peripheral = Peripheral::new(
+            peripheral_uuid,
+            None,
+            None,
+            Weak::<AdapterManager<Peripheral>>::new(),
+            event_receiver,
+            message_sender,
+        );
+
+        let connect_future_state = {
+            let mut connect_fut = Box::pin(api::Peripheral::connect(&peripheral));
+            assert!(matches!(
+                futures::poll!(connect_fut.as_mut()),
+                Poll::Pending
+            ));
+
+            let msg = tokio::time::timeout(TIMEOUT, message_receiver.next())
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                CoreBluetoothMessage::ConnectDevice {
+                    peripheral_uuid: uuid,
+                    future,
+                } => {
+                    assert_eq!(uuid, peripheral_uuid);
+                    future
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+            // connect_fut drops here while still pending
+        };
+
+        let cancel_msg = tokio::time::timeout(TIMEOUT, message_receiver.next())
+            .await
+            .unwrap()
+            .unwrap();
+        match cancel_msg {
+            CoreBluetoothMessage::CancelConnect {
+                peripheral_uuid: uuid,
+                future,
+            } => {
+                assert_eq!(uuid, peripheral_uuid);
+                assert!(Arc::ptr_eq(&future, &connect_future_state));
+            }
+            other => panic!("expected CancelConnect, got {other:?}"),
+        }
+    }
+
     #[test]
     fn gap_name_is_used_until_an_advertisement_name_arrives() {
         let mut local_name = None;
@@ -555,6 +616,39 @@ impl Debug for Peripheral {
             .field("properties", &self.shared.properties)
             .field("message_sender", &self.shared.message_sender)
             .finish()
+    }
+}
+
+struct ConnectCancelGuard {
+    peripheral_uuid: Uuid,
+    future: Option<CoreBluetoothReplyStateShared>,
+    sender: Sender<CoreBluetoothMessage>,
+}
+
+impl ConnectCancelGuard {
+    fn disarm(&mut self) {
+        self.future = None;
+    }
+}
+
+impl Drop for ConnectCancelGuard {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            let msg = CoreBluetoothMessage::CancelConnect {
+                peripheral_uuid: self.peripheral_uuid,
+                future,
+            };
+            if let Err(err) = self.sender.try_send(msg)
+                && err.is_full()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let mut sender = self.sender.clone();
+                let msg = err.into_inner();
+                handle.spawn(async move {
+                    let _ = sender.send(msg).await;
+                });
+            }
+        }
     }
 }
 
@@ -607,15 +701,23 @@ impl api::Peripheral for Peripheral {
 
     async fn connect(&self) -> Result<()> {
         let fut = CoreBluetoothReplyFuture::default();
+        let fut_state = fut.get_state_clone();
+        let mut cancel_guard = ConnectCancelGuard {
+            peripheral_uuid: self.shared.uuid,
+            future: Some(fut_state.clone()),
+            sender: self.shared.message_sender.clone(),
+        };
         self.shared
             .message_sender
             .to_owned()
             .send(CoreBluetoothMessage::ConnectDevice {
                 peripheral_uuid: self.shared.uuid,
-                future: fut.get_state_clone(),
+                future: fut_state,
             })
             .await?;
-        match fut.await {
+        let reply = fut.await;
+        cancel_guard.disarm();
+        match reply {
             CoreBluetoothReply::Connected => {
                 self.shared
                     .mtu

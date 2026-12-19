@@ -3036,7 +3036,8 @@ async fn on_connect_dispatches_device_connected_before_completing_waiter() {
         .await;
 
         // Receive DeviceConnected and finish on_connect.
-        let (event, ()) = futures::future::join(event_receiver.next(), connect_op).await;
+        let (event, should_cancel) = futures::future::join(event_receiver.next(), connect_op).await;
+        assert!(!should_cancel);
         assert!(matches!(
             event,
             Some(CoreBluetoothEvent::DeviceConnected { uuid }) if uuid == peripheral_uuid
@@ -3160,6 +3161,116 @@ async fn connection_failed_drains_queued_disconnect_waiters() {
         tokio::time::timeout(Duration::from_secs(1), disconnect_fut).await,
         Ok(CoreBluetoothReply::Err(ref msg)) if msg == "Device disconnected"
     ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn cancel_connect_cancels_sole_connecting_waiter_without_evicting_peripheral() {
+    let peripheral_uuid = Uuid::from_u128(0xcccc_dddd_eeee_ffff);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    peripheral.set_state(CBPeripheralState::Connecting);
+
+    let connect_fut = CoreBluetoothReplyFuture::default();
+    let connect_state = connect_fut.get_state_clone();
+    internal
+        .connected_future_state
+        .push_back(connect_state.clone());
+
+    assert!(internal.cancel_connect_waiter(&connect_state));
+    assert!(internal.cancelling_connect);
+    assert!(internal.connected_future_state.is_empty());
+
+    // A late didConnectPeripheral while cancelling requests cancellation and emits no DeviceConnected.
+    let (event_sender, mut event_receiver) = mpsc::channel::<CoreBluetoothEvent>(4);
+    assert!(internal.on_connect(peripheral_uuid, &event_sender).await);
+    assert!(event_receiver.try_recv().is_err());
+    assert!(internal.cancelling_connect);
+
+    // When didDisconnectPeripheral arrives, finish_cancelled_connect_disconnect clears the flag
+    // and drains any disconnect waiters without evicting the peripheral.
+    let disconnect_fut = CoreBluetoothReplyFuture::default();
+    internal
+        .disconnected_future_state
+        .push_back(disconnect_fut.get_state_clone());
+    assert!(internal.finish_cancelled_connect_disconnect());
+    assert!(!internal.cancelling_connect);
+    assert!(internal.disconnected_future_state.is_empty());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), disconnect_fut).await,
+        Ok(CoreBluetoothReply::Err(ref msg)) if msg == "Device disconnected"
+    ));
+
+    // A subsequent normal disconnect is NOT treated as a cancelled connect.
+    assert!(!internal.finish_cancelled_connect_disconnect());
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn cancel_connect_with_remaining_waiter_does_not_cancel_connection() {
+    let peripheral_uuid = Uuid::from_u128(0xdddd_eeee_ffff_0001);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    peripheral.set_state(CBPeripheralState::Connecting);
+
+    let first = CoreBluetoothReplyFuture::default();
+    let first_state = first.get_state_clone();
+    let second = CoreBluetoothReplyFuture::default();
+    let second_state = second.get_state_clone();
+    internal
+        .connected_future_state
+        .push_back(first_state.clone());
+    internal
+        .connected_future_state
+        .push_back(second_state.clone());
+
+    // Dropping the first waiter must not cancel the connection for the second waiter.
+    assert!(!internal.cancel_connect_waiter(&first_state));
+    assert!(!internal.cancelling_connect);
+    assert_eq!(internal.connected_future_state.len(), 1);
+    assert!(Arc::ptr_eq(
+        &internal.connected_future_state[0],
+        &second_state
+    ));
+
+    let (event_sender, mut event_receiver) = mpsc::channel::<CoreBluetoothEvent>(4);
+    assert!(!internal.on_connect(peripheral_uuid, &event_sender).await);
+    assert!(matches!(
+        event_receiver.try_recv(),
+        Ok(CoreBluetoothEvent::DeviceConnected { uuid }) if uuid == peripheral_uuid
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), second).await,
+        Ok(CoreBluetoothReply::Connected)
+    ));
+
+    std::mem::forget(internal);
+    std::mem::forget(peripheral);
+}
+
+#[tokio::test]
+async fn cancel_connect_on_already_connected_peripheral_does_not_disconnect() {
+    let peripheral_uuid = Uuid::from_u128(0xeeee_ffff_0001_0002);
+    let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    peripheral.set_state(CBPeripheralState::Connected);
+
+    let redundant = CoreBluetoothReplyFuture::default();
+    let redundant_state = redundant.get_state_clone();
+    internal
+        .connected_future_state
+        .push_back(redundant_state.clone());
+
+    // Dropping a redundant connect() on an already-connected peripheral must not disconnect it.
+    assert!(!internal.cancel_connect_waiter(&redundant_state));
+    assert!(!internal.cancelling_connect);
+    assert!(internal.connected_future_state.is_empty());
+
+    // Cancelling an already-completed (unregistered) waiter is a no-op even if Connecting.
+    peripheral.set_state(CBPeripheralState::Connecting);
+    assert!(!internal.cancel_connect_waiter(&redundant_state));
+    assert!(!internal.cancelling_connect);
 
     std::mem::forget(internal);
     std::mem::forget(peripheral);

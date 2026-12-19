@@ -173,7 +173,9 @@ impl BDAddr {
         let mut address = [0; 6];
         let mut cur = s;
         for byte in address.iter_mut() {
-            let (part, rest) = cur.split_at(2);
+            let (part, rest) = cur
+                .split_at_checked(2)
+                .ok_or(ParseBDAddrError::IncorrectByteCount)?;
             *byte = u8::from_str_radix(part, 16)?;
             cur = rest;
         }
@@ -448,6 +450,13 @@ mod tests {
         assert!(matches!(result, Err(ParseBDAddrError::InvalidDigit(_))));
         let result: Result<BDAddr, _> = "2A00aABbcCZz".parse();
         assert!(matches!(result, Err(ParseBDAddrError::InvalidDigit(_))));
+        // 12-byte non-ASCII strings whose multi-byte characters straddle 2-byte boundaries.
+        let result: Result<BDAddr, _> = "2a00aabbc\u{ff15}".parse();
+        assert_eq!(result, Err(ParseBDAddrError::IncorrectByteCount));
+        let result: Result<BDAddr, _> = "\u{20ac}\u{20ac}\u{20ac}\u{20ac}".parse();
+        assert_eq!(result, Err(ParseBDAddrError::IncorrectByteCount));
+        let result: Result<BDAddr, _> = "0\u{00e9}0aabbccdd".parse();
+        assert_eq!(result, Err(ParseBDAddrError::IncorrectByteCount));
     }
 
     #[test]

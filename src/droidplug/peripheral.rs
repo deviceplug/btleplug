@@ -1,11 +1,14 @@
 use super::jni::{
     jvm,
-    objects::{JBluetoothGattCharacteristic, JBluetoothGattService, JPeripheral},
+    objects::{
+        JBluetoothGattCharacteristic, JBluetoothGattDescriptor, JBluetoothGattService, JPeripheral,
+    },
 };
 use super::jni_utils::{
     arrays::byte_array_to_vec,
     exceptions::throwable_to_string,
     future::{JFuture, JSendFuture},
+    list::for_each_list_element,
     stream::JSendStream,
     task::JPollResult,
     uuid::JUuid,
@@ -21,7 +24,7 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use jni::{
     Env, jni_sig, jni_str,
-    objects::{Global, JObject, JString, JThrowable, JValue},
+    objects::{Global, JObject, JString, JThrowable},
 };
 use once_cell::sync::OnceCell;
 #[cfg(feature = "serde")]
@@ -308,35 +311,31 @@ impl api::Peripheral for Peripheral {
             use std::iter::FromIterator;
 
             let obj = get_poll_result(env, &result_ref)?;
-            let size = env
-                .call_method(&obj, jni_str!("size"), jni_sig!("()I"), &[])?
-                .i()?;
             let mut peripheral_services = Vec::new();
             let mut peripheral_characteristics = Vec::new();
 
-            for i in 0..size {
-                let svc_obj = env
-                    .call_method(
-                        &obj,
-                        jni_str!("get"),
-                        jni_sig!("(I)Ljava/lang/Object;"),
-                        &[JValue::from(i)],
-                    )?
-                    .l()?;
+            for_each_list_element(env, &obj, |env, svc_obj| {
                 let service = env.cast_local::<JBluetoothGattService>(svc_obj)?;
+                let service_uuid = service.get_uuid(env)?;
                 let mut characteristics = BTreeSet::<Characteristic>::new();
-                for characteristic in service.get_characteristics(env)? {
+                let chr_list = service.get_characteristics(env)?;
+                for_each_list_element(env, &chr_list, |env, chr_obj| {
+                    let characteristic = env.cast_local::<JBluetoothGattCharacteristic>(chr_obj)?;
+                    let uuid = characteristic.get_uuid(env)?;
                     let mut descriptors = BTreeSet::new();
-                    for descriptor in characteristic.get_descriptors(env)? {
+                    let desc_list = characteristic.get_descriptors(env)?;
+                    for_each_list_element(env, &desc_list, |env, desc_obj| {
+                        let descriptor = env.cast_local::<JBluetoothGattDescriptor>(desc_obj)?;
                         descriptors.insert(Descriptor {
                             uuid: descriptor.get_uuid(env)?,
-                            service_uuid: service.get_uuid(env)?,
-                            characteristic_uuid: characteristic.get_uuid(env)?,
+                            service_uuid,
+                            characteristic_uuid: uuid,
                         });
-                    }
+                        Ok(())
+                    })?;
                     let char = Characteristic {
-                        service_uuid: service.get_uuid(env)?,
-                        uuid: characteristic.get_uuid(env)?,
+                        service_uuid,
+                        uuid,
                         properties: characteristic.get_properties(env)?,
                         descriptors: descriptors.clone(),
                     };
@@ -349,13 +348,15 @@ impl api::Peripheral for Peripheral {
                         characteristics.insert(char.clone());
                         peripheral_characteristics.push(char.clone());
                     }
-                }
+                    Ok(())
+                })?;
                 peripheral_services.push(Service {
-                    uuid: service.get_uuid(env)?,
+                    uuid: service_uuid,
                     primary: service.is_primary()?,
                     characteristics,
-                })
-            }
+                });
+                Ok(())
+            })?;
             let mut guard = self.shared.lock().map_err(Into::<Error>::into)?;
             guard.services = BTreeSet::from_iter(peripheral_services.clone());
             guard.characteristics = BTreeSet::from_iter(peripheral_characteristics.clone());

@@ -56,6 +56,9 @@ pub struct BLEDevice {
     connection_token: i64,
     pdu_change_token: i64,
     services: Vec<GattDeviceService>,
+    /// Service objects of earlier discoveries on this connection. Cached characteristics may
+    /// still belong to them, so Drop must close them as well.
+    replaced_services: Vec<GattDeviceService>,
     preferred_parameters_request: Option<BluetoothLEPreferredConnectionParametersRequest>,
 }
 
@@ -105,6 +108,7 @@ impl BLEDevice {
             connection_token,
             pdu_change_token,
             services: vec![],
+            replaced_services: vec![],
             preferred_parameters_request: None,
         })
     }
@@ -302,6 +306,7 @@ impl BLEDevice {
                 .map_err(winrt_error)?
                 .into_iter()
                 .collect();
+            self.replaced_services.append(&mut self.services);
             self.services = services;
             debug!("services {:?}", self.services.len());
         } else {
@@ -332,11 +337,11 @@ impl Drop for BLEDevice {
             debug!("Drop:remove_connection_status_changed {:?}", err);
         }
 
-        self.services.iter().for_each(|service| {
+        for service in self.services.iter().chain(&self.replaced_services) {
             if let Err(err) = service.Close() {
                 debug!("Drop:remove_gatt_Service {:?}", err);
             }
-        });
+        }
 
         let result = self.device.Close();
         if let Err(err) = result {

@@ -29,7 +29,6 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use dashmap::DashMap;
 use futures::stream::Stream;
 use log::{trace, warn};
 #[cfg(feature = "serde")]
@@ -41,7 +40,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU16, Ordering},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -83,8 +82,10 @@ struct Shared {
     address: BDAddr,
     mtu: AtomicU16,
     connected: AtomicBool,
-    ble_services: DashMap<Uuid, BLEService>,
-    notifications_channel: broadcast::Sender<ValueNotification>,
+    // Connection state. Neither of these allocates until it is first used, so that a peripheral
+    // that is only ever seen advertising does not pay for them.
+    ble_services: RwLock<HashMap<Uuid, BLEService>>,
+    notifications_channel: OnceLock<broadcast::Sender<ValueNotification>>,
 
     // Mutable, advertised, state...
     address_type: RwLock<Option<AddressType>>,
@@ -140,7 +141,6 @@ fn add_advertised_services(
 
 impl Peripheral {
     pub(crate) fn new(adapter: Weak<AdapterManager<Self>>, address: BDAddr) -> Self {
-        let (broadcast_sender, _) = broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY);
         Peripheral {
             shared: Arc::new(Shared {
                 adapter,
@@ -148,8 +148,8 @@ impl Peripheral {
                 address,
                 mtu: AtomicU16::new(api::DEFAULT_MTU_SIZE),
                 connected: AtomicBool::new(false),
-                ble_services: DashMap::new(),
-                notifications_channel: broadcast_sender,
+                ble_services: RwLock::new(HashMap::new()),
+                notifications_channel: OnceLock::new(),
                 address_type: RwLock::new(None),
                 local_name: RwLock::new(None),
                 has_complete_local_name: AtomicBool::new(false),
@@ -388,9 +388,8 @@ impl Peripheral {
         characteristic_uuid: Uuid,
         context: &str,
     ) -> Result<Arc<BLECharacteristic>> {
-        let ble_service = self
-            .shared
-            .ble_services
+        let ble_services = self.shared.ble_services.read().unwrap();
+        let ble_service = ble_services
             .get(&service_uuid)
             .ok_or_else(|| Error::NotSupported(format!("Service not found for {context}")))?;
         ble_service
@@ -398,6 +397,13 @@ impl Peripheral {
             .get(&characteristic_uuid)
             .cloned()
             .ok_or_else(|| Error::NotSupported(format!("Characteristic not found for {context}")))
+    }
+
+    /// Returns the sender of the notification channel, creating the channel on first use.
+    fn notifications_sender(&self) -> &broadcast::Sender<ValueNotification> {
+        self.shared
+            .notifications_channel
+            .get_or_init(|| broadcast::channel(NOTIFICATIONS_CHANNEL_CAPACITY).0)
     }
 
     fn emit_event(&self, event: CentralEvent) {
@@ -463,10 +469,11 @@ impl Debug for Peripheral {
             ""
         };
         let properties = self.derive_properties();
+        let ble_services = self.shared.ble_services.read().unwrap();
         write!(
             f,
             "{} properties: {:?}, services: {:?} {}",
-            self.shared.address, properties, self.shared.ble_services, connected
+            self.shared.address, properties, ble_services, connected
         )
     }
 }
@@ -496,8 +503,10 @@ impl ApiPeripheral for Peripheral {
     fn services(&self) -> BTreeSet<Service> {
         self.shared
             .ble_services
-            .iter()
-            .map(|item| item.value().to_service())
+            .read()
+            .unwrap()
+            .values()
+            .map(|service| service.to_service())
             .collect()
     }
 
@@ -562,7 +571,7 @@ impl ApiPeripheral for Peripheral {
         }
         let mut d = self.shared.device.lock().await;
         // Services from a replaced BLEDevice are closed when it drops.
-        self.shared.ble_services.clear();
+        self.shared.ble_services.write().unwrap().clear();
         *d = Some(device);
         self.shared.connected.store(true, Ordering::Relaxed);
         self.emit_event(CentralEvent::DeviceConnected(self.shared.address.into()));
@@ -573,7 +582,7 @@ impl ApiPeripheral for Peripheral {
     async fn disconnect(&self) -> Result<()> {
         // We need to clear the services because if this device is re-connected,
         // the cached service objects will no longer be valid (they must be refreshed).
-        self.shared.ble_services.clear();
+        self.shared.ble_services.write().unwrap().clear();
         let mut device = self.shared.device.lock().await;
         *device = None;
         self.shared.connected.store(false, Ordering::Relaxed);
@@ -588,7 +597,7 @@ impl ApiPeripheral for Peripheral {
             let gatt_services = device.discover_services().await?;
             for service in gatt_services {
                 let uuid = utils::to_uuid(&service.Uuid().unwrap());
-                if !self.shared.ble_services.contains_key(&uuid) {
+                if !self.shared.ble_services.read().unwrap().contains_key(&uuid) {
                     match BLEDevice::get_characteristics(service).await {
                         Ok(characteristics) => {
                             let characteristics = characteristics
@@ -630,7 +639,7 @@ impl ApiPeripheral for Peripheral {
                                 })
                                 .collect();
 
-                            self.shared.ble_services.insert(
+                            self.shared.ble_services.write().unwrap().insert(
                                 uuid,
                                 BLEService {
                                     uuid,
@@ -670,7 +679,7 @@ impl ApiPeripheral for Peripheral {
             characteristic.uuid,
             "subscribe",
         )?;
-        let notifications_sender = self.shared.notifications_channel.clone();
+        let notifications_sender = self.notifications_sender().clone();
         let uuid = characteristic.uuid;
         let service_uuid = characteristic.service_uuid;
         ble_characteristic
@@ -705,7 +714,7 @@ impl ApiPeripheral for Peripheral {
     }
 
     async fn notifications(&self) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>> {
-        let receiver = self.shared.notifications_channel.subscribe();
+        let receiver = self.notifications_sender().subscribe();
         Ok(notifications_stream_from_broadcast_receiver(receiver))
     }
 

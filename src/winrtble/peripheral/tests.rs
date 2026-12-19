@@ -138,3 +138,16 @@ fn parse_service_data_128bit_valid_data() {
 fn parse_service_data_unknown_type_returns_none() {
     assert!(parse_service_data(0xFF, &[0x01, 0x02]).is_none());
 }
+
+#[test]
+fn new_peripheral_defers_connection_state_allocations() {
+    let peripheral = Peripheral::new(Weak::new(), BDAddr::default());
+
+    assert_eq!(peripheral.shared.ble_services.read().unwrap().capacity(), 0);
+    assert!(peripheral.shared.notifications_channel.get().is_none());
+
+    let sender1 = peripheral.notifications_sender() as *const _;
+    assert!(peripheral.shared.notifications_channel.get().is_some());
+    let sender2 = peripheral.notifications_sender() as *const _;
+    assert_eq!(sender1, sender2);
+}

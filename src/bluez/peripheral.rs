@@ -1,4 +1,4 @@
-use super::session_state::SessionState;
+use super::session_state::{ReadKey, SessionState};
 use async_trait::async_trait;
 use bluez_async::{
     BluetoothError, BluetoothEvent, BluetoothSession, CharacteristicEvent, CharacteristicFlags,
@@ -317,10 +317,15 @@ impl api::Peripheral for Peripheral {
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
         let characteristic_info = self.characteristic_info(characteristic)?;
-        Ok(self
-            .session
-            .read_characteristic_value(&characteristic_info.id)
-            .await?)
+        let session = self.session.clone();
+        let id = characteristic_info.id;
+        self.state
+            .read_coalesced(
+                &self.device,
+                ReadKey::Characteristic(id.clone()),
+                || async move { Ok(session.read_characteristic_value(&id).await?) },
+            )
+            .await
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {
@@ -360,10 +365,15 @@ impl api::Peripheral for Peripheral {
 
     async fn read_descriptor(&self, descriptor: &Descriptor) -> Result<Vec<u8>> {
         let descriptor_info = self.descriptor_info(descriptor)?;
-        Ok(self
-            .session
-            .read_descriptor_value(&descriptor_info.id)
-            .await?)
+        let session = self.session.clone();
+        let id = descriptor_info.id;
+        self.state
+            .read_coalesced(
+                &self.device,
+                ReadKey::Descriptor(id.clone()),
+                || async move { Ok(session.read_descriptor_value(&id).await?) },
+            )
+            .await
     }
 }
 

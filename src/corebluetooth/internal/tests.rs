@@ -2325,3 +2325,102 @@ fn autorelease_pool_window_releases_autoreleased_objects() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn write_characteristic_callback_with_nil_service_does_not_panic() {
+    let peripheral = test_peripheral_with_uuid(Uuid::from_u128(0x1111_2222_3333_4444));
+    std::mem::forget(peripheral.clone());
+
+    let char_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb));
+    let characteristic = unsafe {
+        CBMutableCharacteristic::initWithType_properties_value_permissions(
+            CBMutableCharacteristic::alloc(),
+            &char_cbuuid,
+            CBCharacteristicProperties::Write,
+            None,
+            CBAttributePermissions::Writeable,
+        )
+    };
+    assert!(unsafe { characteristic.service() }.is_none());
+
+    let (sender, mut receiver) = mpsc::channel(4);
+    let delegate = CentralDelegate::new(sender);
+    let err = NSError::new(1, ns_string!("BtlePlugCoreBluetoothTests"));
+
+    unsafe {
+        delegate.peripheral_didWriteValueForCharacteristic_error(
+            &peripheral,
+            &characteristic,
+            None,
+        );
+        delegate.peripheral_didWriteValueForCharacteristic_error(
+            &peripheral,
+            &characteristic,
+            Some(&err),
+        );
+    }
+
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn descriptor_callbacks_with_nil_back_pointers_do_not_panic() {
+    let peripheral = test_peripheral_with_uuid(Uuid::from_u128(0x2222_3333_4444_5555));
+    std::mem::forget(peripheral.clone());
+
+    let desc_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002902_0000_1000_8000_00805f9b34fb));
+    let desc_value = NSData::from_vec(vec![0u8]);
+    let standalone_descriptor = unsafe {
+        CBMutableDescriptor::initWithType_value(
+            CBMutableDescriptor::alloc(),
+            &desc_cbuuid,
+            Some(&desc_value),
+        )
+    };
+    assert!(unsafe { standalone_descriptor.characteristic() }.is_none());
+
+    let char_cbuuid = uuid_to_cbuuid(Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb));
+    let standalone_characteristic = unsafe {
+        CBMutableCharacteristic::initWithType_properties_value_permissions(
+            CBMutableCharacteristic::alloc(),
+            &char_cbuuid,
+            CBCharacteristicProperties::Read,
+            None,
+            CBAttributePermissions::Readable,
+        )
+    };
+    let attached_descriptor = unsafe {
+        CBMutableDescriptor::initWithType_value(
+            CBMutableDescriptor::alloc(),
+            &desc_cbuuid,
+            Some(&desc_value),
+        )
+    };
+    let descriptors_array =
+        NSArray::from_retained_slice(&[Retained::into_super(attached_descriptor.clone())]);
+    unsafe { standalone_characteristic.setDescriptors(Some(&descriptors_array)) };
+    assert!(unsafe { standalone_characteristic.service() }.is_none());
+
+    let (sender, mut receiver) = mpsc::channel(4);
+    let delegate = CentralDelegate::new(sender);
+    let err = NSError::new(1, ns_string!("BtlePlugCoreBluetoothTests"));
+
+    for descriptor in [&standalone_descriptor, &attached_descriptor] {
+        unsafe {
+            delegate.peripheral_didUpdateValueForDescriptor_error(&peripheral, descriptor, None);
+            delegate.peripheral_didUpdateValueForDescriptor_error(
+                &peripheral,
+                descriptor,
+                Some(&err),
+            );
+            delegate.peripheral_didWriteValueForDescriptor_error(&peripheral, descriptor, None);
+            delegate.peripheral_didWriteValueForDescriptor_error(
+                &peripheral,
+                descriptor,
+                Some(&err),
+            );
+        }
+    }
+
+    assert!(receiver.try_recv().is_err());
+}

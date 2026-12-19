@@ -35,12 +35,15 @@ use std::sync::Weak;
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::{self, Debug, Display, Formatter},
+    hash::Hash,
     pin::Pin,
     sync::{Arc, Mutex, atomic::AtomicU16},
 };
 use tokio::sync::broadcast;
 use tokio::task;
 use uuid::Uuid;
+
+const MAX_ADVERTISEMENT_DATA_ENTRIES: usize = 64;
 
 #[cfg_attr(
     feature = "serde",
@@ -152,9 +155,11 @@ impl Peripheral {
                     )) => {
                         let mut properties = shared.properties.lock().unwrap();
                         properties.rssi = Some(rssi);
-                        properties
-                            .manufacturer_data
-                            .insert(manufacturer_id, data.clone());
+                        insert_advertisement_entry(
+                            &mut properties.manufacturer_data,
+                            manufacturer_id,
+                            data,
+                        );
                         shared.emit_event(CentralEvent::ManufacturerDataAdvertisement {
                             id: shared.uuid.into(),
                             manufacturer_data: properties.manufacturer_data.clone(),
@@ -163,7 +168,10 @@ impl Peripheral {
                     Some(PeripheralEventInternal::ServiceData(service_data, rssi)) => {
                         let mut properties = shared.properties.lock().unwrap();
                         properties.rssi = Some(rssi);
-                        properties.service_data.extend(service_data.clone());
+                        merge_advertisement_data(
+                            &mut properties.service_data,
+                            service_data.clone(),
+                        );
 
                         shared.emit_event(CentralEvent::ServiceDataAdvertisement {
                             id: shared.uuid.into(),
@@ -248,6 +256,28 @@ fn merge_names(
     {
         *local_name = Some(name);
     }
+}
+
+fn insert_advertisement_entry<K: Eq + Hash>(
+    current: &mut HashMap<K, Vec<u8>>,
+    key: K,
+    value: Vec<u8>,
+) {
+    if current.len() >= MAX_ADVERTISEMENT_DATA_ENTRIES && !current.contains_key(&key) {
+        current.clear();
+    }
+    current.insert(key, value);
+}
+
+fn merge_advertisement_data<K: Eq + Hash>(
+    current: &mut HashMap<K, Vec<u8>>,
+    new: HashMap<K, Vec<u8>>,
+) {
+    let added = new.keys().filter(|key| !current.contains_key(key)).count();
+    if current.len() + added > MAX_ADVERTISEMENT_DATA_ENTRIES {
+        current.clear();
+    }
+    current.extend(new.into_iter().take(MAX_ADVERTISEMENT_DATA_ENTRIES));
 }
 
 impl Display for Peripheral {
@@ -605,6 +635,107 @@ mod tests {
 
         assert_eq!(local_name.as_deref(), Some("GAP name"));
         assert_eq!(advertisement_name, None);
+    }
+
+    #[test]
+    fn advertisement_data_is_merged_across_advertisements() {
+        let mut manufacturer_data = HashMap::from([(0x004c, vec![1])]);
+
+        insert_advertisement_entry(&mut manufacturer_data, 0x0059, vec![2]);
+        insert_advertisement_entry(&mut manufacturer_data, 0x004c, vec![3]);
+
+        assert_eq!(
+            manufacturer_data,
+            HashMap::from([(0x004c, vec![3]), (0x0059, vec![2])])
+        );
+    }
+
+    #[test]
+    fn manufacturer_data_entry_is_bounded_and_updates_in_place_at_capacity() {
+        let mut manufacturer_data = HashMap::new();
+        for manufacturer_id in 0..MAX_ADVERTISEMENT_DATA_ENTRIES as u16 {
+            insert_advertisement_entry(&mut manufacturer_data, manufacturer_id, vec![0]);
+        }
+        assert_eq!(manufacturer_data.len(), MAX_ADVERTISEMENT_DATA_ENTRIES);
+
+        // Updating an existing key at capacity preserves all other keys.
+        insert_advertisement_entry(&mut manufacturer_data, 0, vec![1]);
+        assert_eq!(manufacturer_data.len(), MAX_ADVERTISEMENT_DATA_ENTRIES);
+        assert_eq!(manufacturer_data[&0], vec![1]);
+
+        // Inserting a new key past capacity clears older entries and keeps the latest.
+        insert_advertisement_entry(&mut manufacturer_data, u16::MAX, vec![2]);
+        assert_eq!(manufacturer_data, HashMap::from([(u16::MAX, vec![2])]));
+    }
+
+    #[test]
+    fn service_data_merge_is_strictly_bounded() {
+        let mut service_data = HashMap::new();
+        for n in 0..MAX_ADVERTISEMENT_DATA_ENTRIES as u128 {
+            merge_advertisement_data(
+                &mut service_data,
+                HashMap::from([(Uuid::from_u128(n), vec![0])]),
+            );
+        }
+        assert_eq!(service_data.len(), MAX_ADVERTISEMENT_DATA_ENTRIES);
+
+        // Updating an existing key at capacity preserves all other keys.
+        merge_advertisement_data(
+            &mut service_data,
+            HashMap::from([(Uuid::from_u128(0), vec![9])]),
+        );
+        assert_eq!(service_data.len(), MAX_ADVERTISEMENT_DATA_ENTRIES);
+        assert_eq!(service_data[&Uuid::from_u128(0)], vec![9]);
+
+        // Oversized single advertisement is still capped at MAX_ADVERTISEMENT_DATA_ENTRIES.
+        let oversized: HashMap<Uuid, Vec<u8>> =
+            (1000..1000 + MAX_ADVERTISEMENT_DATA_ENTRIES as u128 + 16)
+                .map(|n| (Uuid::from_u128(n), vec![1]))
+                .collect();
+        merge_advertisement_data(&mut service_data, oversized);
+        assert_eq!(service_data.len(), MAX_ADVERTISEMENT_DATA_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn changing_service_data_uuids_do_not_accumulate() {
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        const ADVERTISEMENTS: u128 = 1000;
+
+        let (message_sender, _message_receiver) = mpsc::channel(1);
+        let (mut event_sender, event_receiver) = mpsc::channel(1);
+        let peripheral = Peripheral::new(
+            Uuid::from_u128(0x12345678_1234_5678_1234_567812345678),
+            None,
+            None,
+            Weak::<AdapterManager<Peripheral>>::new(),
+            event_receiver,
+            message_sender,
+        );
+
+        for n in 0..ADVERTISEMENTS {
+            let service_data = HashMap::from([(Uuid::from_u128(n), vec![0xaa; 4])]);
+            event_sender
+                .send(PeripheralEventInternal::ServiceData(service_data, -60))
+                .await
+                .expect("peripheral event loop stopped");
+        }
+
+        let latest = Uuid::from_u128(ADVERTISEMENTS - 1);
+        let service_data = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let properties = api::Peripheral::properties(&peripheral).await.unwrap();
+                let service_data = properties.unwrap().service_data;
+                if service_data.contains_key(&latest) {
+                    break service_data;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the last advertisement was not merged");
+        assert!(service_data.len() <= MAX_ADVERTISEMENT_DATA_ENTRIES);
     }
 }
 

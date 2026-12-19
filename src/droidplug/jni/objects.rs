@@ -538,8 +538,7 @@ impl<'local> JScanResult<'local> {
                 for i in 0..size {
                     let key = sparse_arr.key_at(env, i)?;
                     let value = sparse_arr.value_at(env, i)?;
-                    let value_arr =
-                        unsafe { jni::objects::JByteArray::from_raw(env, value.into_raw()) };
+                    let value_arr = env.cast_local::<jni::objects::JByteArray>(value)?;
                     let data =
                         crate::droidplug::jni_utils::arrays::byte_array_to_vec(env, &value_arr)?;
                     manufacturer_data.insert(key as u16, data);
@@ -596,8 +595,7 @@ impl<'local> JScanResult<'local> {
                     let parcel_uuid = env.cast_local::<JParcelUuid>(key)?;
                     let juuid = parcel_uuid.get_uuid(env)?;
                     let uuid = juuid.as_uuid(env)?;
-                    let value_arr =
-                        unsafe { jni::objects::JByteArray::from_raw(env, value.into_raw()) };
+                    let value_arr = env.cast_local::<jni::objects::JByteArray>(value)?;
                     let data =
                         crate::droidplug::jni_utils::arrays::byte_array_to_vec(env, &value_arr)?;
                     service_data.insert(uuid, data);

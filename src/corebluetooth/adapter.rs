@@ -173,6 +173,9 @@ impl Adapter {
                             manager_clone.emit(CentralEvent::DeviceUpdated(id));
                         }
                     }
+                    CoreBluetoothEvent::DeviceConnected { uuid } => {
+                        manager_clone.emit(CentralEvent::DeviceConnected(uuid.into()));
+                    }
                     CoreBluetoothEvent::DeviceDisconnected { uuid } => {
                         handles.remove(&uuid.into());
                         manager_clone.emit(CentralEvent::DeviceDisconnected(uuid.into()));

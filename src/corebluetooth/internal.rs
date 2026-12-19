@@ -225,6 +225,7 @@ pub enum CoreBluetoothReply {
     ServicesDiscovered(BTreeSet<Service>, u16),
     State(CBPeripheralState),
     Ok,
+    NotConnected,
     Peripherals(Vec<Peripheral>),
     Err(String),
 }
@@ -620,6 +621,77 @@ impl PeripheralInternal {
         }
     }
 
+    async fn on_connect(
+        &mut self,
+        peripheral_uuid: Uuid,
+        event_sender: &Sender<CoreBluetoothEvent>,
+    ) {
+        if self.connected_future_state.is_empty() {
+            debug!(
+                "Ignoring duplicate connection callback for peripheral {}",
+                peripheral_uuid
+            );
+            return;
+        }
+        let mut sender = event_sender.clone();
+        if let Err(e) = sender
+            .send(CoreBluetoothEvent::DeviceConnected {
+                uuid: peripheral_uuid,
+            })
+            .await
+        {
+            error!("Error dispatching event: {:?}", e);
+        }
+        self.complete_connect(CoreBluetoothReply::Connected);
+    }
+
+    fn on_connection_failed(&mut self, peripheral_uuid: Uuid, error: String) {
+        let disconnect_reply = CoreBluetoothReply::Err("Device disconnected".to_string());
+        for future in self.disconnected_future_state.drain(..) {
+            future.lock().unwrap().set_reply(disconnect_reply.clone());
+        }
+        if self.connected_future_state.is_empty() {
+            debug!(
+                "Ignoring duplicate connection failure callback for peripheral {}",
+                peripheral_uuid
+            );
+        } else {
+            self.complete_connect(CoreBluetoothReply::Err(error));
+        }
+    }
+
+    fn should_complete_disconnect_immediately(&self) -> bool {
+        let state = unsafe { self.peripheral.state() };
+        state == CBPeripheralState::Disconnected && self.connected_future_state.is_empty()
+    }
+
+    fn read_rssi(&mut self, fut: CoreBluetoothReplyStateShared) {
+        if unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
+            fut.lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::NotConnected);
+            return;
+        }
+        trace!("Reading RSSI!");
+        unsafe {
+            self.peripheral.readRSSI();
+        }
+        self.read_rssi_future_state.push_back(fut);
+    }
+
+    fn discover_services(&mut self, fut: CoreBluetoothReplyStateShared) {
+        if unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
+            fut.lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::NotConnected);
+            return;
+        }
+        trace!("Discovering services!");
+        self.services_discovered_future_state.push_back(fut);
+        // This will trigger the delegate_peripheral_diddiscoverservices in central_delegate.rs
+        unsafe { self.peripheral.discoverServices(None) };
+    }
+
     /// Queue a subscribe or unsubscribe request for one characteristic.
     ///
     /// Requests are processed in queue order: only the head is ever
@@ -939,6 +1011,9 @@ pub enum CoreBluetoothEvent {
         local_name: Option<String>,
         advertisement_name: Option<String>,
     },
+    DeviceConnected {
+        uuid: Uuid,
+    },
     DeviceDisconnected {
         uuid: Uuid,
     },
@@ -1203,16 +1278,11 @@ impl CoreBluetoothInternal {
         }
     }
 
-    fn on_peripheral_connect(&mut self, peripheral_uuid: Uuid) {
+    async fn on_peripheral_connect(&mut self, peripheral_uuid: Uuid) {
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            if peripheral.connected_future_state.is_empty() {
-                debug!(
-                    "Ignoring duplicate connection callback for peripheral {}",
-                    peripheral_uuid
-                );
-            } else {
-                peripheral.complete_connect(CoreBluetoothReply::Connected);
-            }
+            peripheral
+                .on_connect(peripheral_uuid, &self.event_sender)
+                .await;
         }
     }
 
@@ -1224,14 +1294,7 @@ impl CoreBluetoothInternal {
         trace!("Got connection fail event!");
         let error = error_description.unwrap_or(String::from("Connection failed"));
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            if peripheral.connected_future_state.is_empty() {
-                debug!(
-                    "Ignoring duplicate connection failure callback for peripheral {}",
-                    peripheral_uuid
-                );
-            } else {
-                peripheral.complete_connect(CoreBluetoothReply::Err(error));
-            }
+            peripheral.on_connection_failed(peripheral_uuid, error);
         }
     }
 
@@ -1414,6 +1477,10 @@ impl CoreBluetoothInternal {
     fn disconnect_peripheral(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
         trace!("Trying to disconnect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
+            if p.should_complete_disconnect_immediately() {
+                fut.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
+                return;
+            }
             trace!("Disconnecting peripheral!");
             p.disconnected_future_state.push_back(fut);
             unsafe { self.manager.cancelPeripheralConnection(&p.peripheral) };
@@ -1624,13 +1691,7 @@ impl CoreBluetoothInternal {
             complete_missing(fut, "Peripheral");
             return;
         };
-        {
-            trace!("Reading RSSI!");
-            unsafe {
-                peripheral.peripheral.readRSSI();
-            }
-            peripheral.read_rssi_future_state.push_back(fut);
-        }
+        peripheral.read_rssi(fut);
     }
 
     async fn on_read_rssi(&mut self, peripheral_uuid: Uuid, rssi: i16, error: Option<String>) {
@@ -1728,10 +1789,7 @@ impl CoreBluetoothInternal {
 
     fn discover_services(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
-            trace!("Discovering services!");
-            p.services_discovered_future_state.push_back(fut);
-            // This will trigger the delegate_peripheral_diddiscoverservices in central_delegate.rs
-            unsafe { p.peripheral.discoverServices(None) };
+            p.discover_services(fut);
         } else {
             fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
                 "Peripheral no longer available".into(),
@@ -1849,7 +1907,7 @@ impl CoreBluetoothInternal {
                         self.on_discovered_characteristic_descriptors(peripheral_uuid, service_uuid, characteristic_uuid, descriptors, error)
                     }
                     CentralDelegateEvent::ConnectedDevice{peripheral_uuid} => {
-                        self.on_peripheral_connect(peripheral_uuid)
+                        self.on_peripheral_connect(peripheral_uuid).await
                     },
                     CentralDelegateEvent::ConnectionFailed{peripheral_uuid, error_description} => {
                         self.on_peripheral_connection_failed(peripheral_uuid, error_description)

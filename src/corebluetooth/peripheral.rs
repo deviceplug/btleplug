@@ -370,6 +370,166 @@ mod tests {
         refused_notification_request_maps_to_runtime_error(false).await;
     }
 
+    #[tokio::test]
+    async fn connect_leaves_device_connected_to_the_adapter() {
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let peripheral_uuid = Uuid::from_u128(0x12345678_1234_5678_1234_567812345678);
+        let manager = Arc::new(AdapterManager::<Peripheral>::default());
+        let (message_sender, mut message_receiver) = mpsc::channel(1);
+        let (_event_sender, event_receiver) = mpsc::channel(1);
+        let peripheral = Peripheral::new(
+            peripheral_uuid,
+            None,
+            None,
+            Arc::downgrade(&manager),
+            event_receiver,
+            message_sender,
+        );
+        let mut events = manager.event_stream();
+
+        let request = tokio::spawn(async move { api::Peripheral::connect(&peripheral).await });
+        let message = tokio::time::timeout(TIMEOUT, message_receiver.next())
+            .await
+            .expect("connect did not send a message")
+            .expect("message channel closed");
+        match message {
+            CoreBluetoothMessage::ConnectDevice { future, .. } => future
+                .lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::Connected),
+            message => panic!("unexpected message: {message:?}"),
+        }
+        tokio::time::timeout(TIMEOUT, request)
+            .await
+            .expect("connect did not complete")
+            .expect("connect task panicked")
+            .expect("connect failed");
+
+        manager.emit(CentralEvent::DeviceUpdated(peripheral_uuid.into()));
+        match tokio::time::timeout(TIMEOUT, events.next()).await {
+            Ok(Some(CentralEvent::DeviceUpdated(_))) => (),
+            event => panic!("unexpected event: {event:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_of_untracked_peripheral_keeps_rediscovered_entry() {
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let peripheral_uuid = Uuid::from_u128(0x12345678_1234_5678_1234_567812345678);
+        let manager = Arc::new(AdapterManager::<Peripheral>::default());
+        let (message_sender, mut message_receiver) = mpsc::channel(1);
+        let new_peripheral = |message_sender| {
+            let (event_sender, event_receiver) = mpsc::channel(1);
+            let peripheral = Peripheral::new(
+                peripheral_uuid,
+                None,
+                None,
+                Arc::downgrade(&manager),
+                event_receiver,
+                message_sender,
+            );
+            (peripheral, event_sender)
+        };
+        let (stale, _stale_events) = new_peripheral(message_sender.clone());
+        let (rediscovered, _rediscovered_events) = new_peripheral(message_sender);
+        manager.add_peripheral(rediscovered);
+        let mut events = manager.event_stream();
+
+        let request = tokio::spawn(async move { api::Peripheral::disconnect(&stale).await });
+        let message = tokio::time::timeout(TIMEOUT, message_receiver.next())
+            .await
+            .expect("disconnect did not send a message")
+            .expect("message channel closed");
+        match message {
+            CoreBluetoothMessage::DisconnectDevice { future, .. } => {
+                future.lock().unwrap().set_reply(CoreBluetoothReply::Ok)
+            }
+            message => panic!("unexpected message: {message:?}"),
+        }
+        tokio::time::timeout(TIMEOUT, request)
+            .await
+            .expect("disconnect did not complete")
+            .expect("disconnect task panicked")
+            .expect("disconnect failed");
+
+        assert!(manager.peripheral(&peripheral_uuid.into()).is_some());
+        manager.emit(CentralEvent::DeviceUpdated(peripheral_uuid.into()));
+        assert!(matches!(
+            tokio::time::timeout(TIMEOUT, events.next()).await,
+            Ok(Some(CentralEvent::DeviceUpdated(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn not_connected_reply_maps_to_error_not_connected() {
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let peripheral_uuid = Uuid::from_u128(0x12345678_1234_5678_1234_567812345678);
+        let (message_sender, mut message_receiver) = mpsc::channel(2);
+        let (_event_sender, event_receiver) = mpsc::channel(1);
+        let peripheral = Peripheral::new(
+            peripheral_uuid,
+            None,
+            None,
+            Weak::<AdapterManager<Peripheral>>::new(),
+            event_receiver,
+            message_sender,
+        );
+
+        let p_rssi = peripheral.clone();
+        let rssi_task = tokio::spawn(async move { api::Peripheral::read_rssi(&p_rssi).await });
+        match tokio::time::timeout(TIMEOUT, message_receiver.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            CoreBluetoothMessage::ReadRssi { future, .. } => future
+                .lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::NotConnected),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        assert!(matches!(
+            tokio::time::timeout(TIMEOUT, rssi_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::NotConnected)
+        ));
+
+        let discover_task =
+            tokio::spawn(async move { api::Peripheral::discover_services(&peripheral).await });
+        match tokio::time::timeout(TIMEOUT, message_receiver.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            CoreBluetoothMessage::DiscoverServices { future, .. } => future
+                .lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::NotConnected),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        assert!(matches!(
+            tokio::time::timeout(TIMEOUT, discover_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::NotConnected)
+        ));
+    }
+
     #[test]
     fn gap_name_is_used_until_an_advertisement_name_arrives() {
         let mut local_name = None;
@@ -460,8 +620,6 @@ impl api::Peripheral for Peripheral {
                 self.shared
                     .mtu
                     .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
-                self.shared
-                    .emit_event(CentralEvent::DeviceConnected(self.shared.uuid.into()));
             }
             CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
             _ => panic!("Shouldn't get anything but connected or err!"),
@@ -481,12 +639,8 @@ impl api::Peripheral for Peripheral {
             })
             .await?;
         match fut.await {
-            CoreBluetoothReply::Ok => {
-                self.shared
-                    .emit_event(CentralEvent::DeviceDisconnected(self.shared.uuid.into()));
-                trace!("Device disconnected!");
-            }
-            _ => error!("Shouldn't get anything but Ok!"),
+            CoreBluetoothReply::Ok | CoreBluetoothReply::Err(_) => trace!("Device disconnected!"),
+            _ => error!("Shouldn't get anything but Ok or Err!"),
         }
         Ok(())
     }
@@ -509,6 +663,7 @@ impl api::Peripheral for Peripheral {
                     .store(mtu, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
+            CoreBluetoothReply::NotConnected => return Err(Error::NotConnected),
             CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
             _ => panic!("Shouldn't get anything but discovered or err!"),
         }
@@ -659,6 +814,7 @@ impl api::Peripheral for Peripheral {
             .await?;
         match fut.await {
             CoreBluetoothReply::ReadRssi(rssi) => Ok(rssi),
+            CoreBluetoothReply::NotConnected => Err(Error::NotConnected),
             CoreBluetoothReply::Err(msg) => Err(Error::RuntimeError(msg)),
             _ => panic!("Unexpected reply for read_rssi"),
         }

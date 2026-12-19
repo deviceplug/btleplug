@@ -224,11 +224,28 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
-        if !self.is_connected().await? {
-            self.clear_discovered_services()?;
-        }
-        self.session.connect(&self.device).await?;
-        Ok(())
+        let disconnect_session = self.session.clone();
+        let disconnect_device = self.device.clone();
+        self.state
+            .connect_coordinated(
+                &self.device,
+                || self.is_connected(),
+                || self.clear_discovered_services(),
+                || async {
+                    self.session.connect(&self.device).await?;
+                    Ok(())
+                },
+                move || async move {
+                    if let Err(err) = disconnect_session.disconnect(&disconnect_device).await {
+                        log::debug!(
+                            "Failed to withdraw abandoned connect for {:?}: {}",
+                            disconnect_device,
+                            err
+                        );
+                    }
+                },
+            )
+            .await
     }
 
     async fn disconnect(&self) -> Result<()> {

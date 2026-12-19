@@ -299,34 +299,14 @@ impl<'local> JBluetoothGattService<'local> {
         uuid_obj.as_uuid(env)
     }
 
-    pub fn get_characteristics(
-        &self,
-        env: &mut Env<'local>,
-    ) -> Result<Vec<JBluetoothGattCharacteristic<'local>>> {
-        let obj = env
-            .call_method(
-                self,
-                jni_str!("getCharacteristics"),
-                jni_sig!("()Ljava/util/List;"),
-                &[],
-            )?
-            .l()?;
-        let size = env
-            .call_method(&obj, jni_str!("size"), jni_sig!("()I"), &[])?
-            .i()?;
-        let mut chr_vec = Vec::with_capacity(size as usize);
-        for i in 0..size {
-            let chr = env
-                .call_method(
-                    &obj,
-                    jni_str!("get"),
-                    jni_sig!("(I)Ljava/lang/Object;"),
-                    &[jni::objects::JValue::from(i)],
-                )?
-                .l()?;
-            chr_vec.push(env.cast_local::<JBluetoothGattCharacteristic>(chr)?);
-        }
-        Ok(chr_vec)
+    pub fn get_characteristics(&self, env: &mut Env<'local>) -> Result<JObject<'local>> {
+        env.call_method(
+            self,
+            jni_str!("getCharacteristics"),
+            jni_sig!("()Ljava/util/List;"),
+            &[],
+        )?
+        .l()
     }
 }
 
@@ -364,34 +344,14 @@ impl<'local> JBluetoothGattCharacteristic<'local> {
         crate::droidplug::jni_utils::arrays::byte_array_to_vec(env, &value_arr)
     }
 
-    pub fn get_descriptors(
-        &self,
-        env: &mut Env<'local>,
-    ) -> Result<Vec<JBluetoothGattDescriptor<'local>>> {
-        let obj = env
-            .call_method(
-                self,
-                jni_str!("getDescriptors"),
-                jni_sig!("()Ljava/util/List;"),
-                &[],
-            )?
-            .l()?;
-        let size = env
-            .call_method(&obj, jni_str!("size"), jni_sig!("()I"), &[])?
-            .i()?;
-        let mut desc_vec = Vec::with_capacity(size as usize);
-        for i in 0..size {
-            let desc = env
-                .call_method(
-                    &obj,
-                    jni_str!("get"),
-                    jni_sig!("(I)Ljava/lang/Object;"),
-                    &[jni::objects::JValue::from(i)],
-                )?
-                .l()?;
-            desc_vec.push(env.cast_local::<JBluetoothGattDescriptor>(desc)?);
-        }
-        Ok(desc_vec)
+    pub fn get_descriptors(&self, env: &mut Env<'local>) -> Result<JObject<'local>> {
+        env.call_method(
+            self,
+            jni_str!("getDescriptors"),
+            jni_sig!("()Ljava/util/List;"),
+            &[],
+        )?
+        .l()
     }
 }
 

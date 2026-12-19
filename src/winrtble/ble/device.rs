@@ -190,6 +190,7 @@ impl BLEDevice {
                 )
                 .into(),
             )),
+            Ok(GattCommunicationStatus::Unreachable) => Err(Error::NotConnected),
             Ok(status) => {
                 debug!("characteristic read failed due to {:?}", status);
                 Ok(vec![])
@@ -218,19 +219,20 @@ impl BLEDevice {
                 .map_err(|_| Error::TimedOut(GATT_CACHE_TIMEOUT))??
             }
         };
-        let status = async_result.Status();
-        if status == Ok(GattCommunicationStatus::Success) {
-            let results = async_result.Descriptors()?;
-            debug!("descriptors {:?}", results.Size());
-            Ok(results.into_iter().collect())
-        } else {
-            Err(Error::Other(
+        match async_result.Status() {
+            Ok(GattCommunicationStatus::Success) => {
+                let results = async_result.Descriptors()?;
+                debug!("descriptors {:?}", results.Size());
+                Ok(results.into_iter().collect())
+            }
+            Ok(GattCommunicationStatus::Unreachable) => Err(Error::NotConnected),
+            status => Err(Error::Other(
                 format!(
                     "get_characteristic_descriptors for {:?} failed: {:?}",
                     characteristic, status
                 )
                 .into(),
-            ))
+            )),
         }
     }
 

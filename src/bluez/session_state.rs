@@ -43,6 +43,114 @@ impl std::error::Error for SharedError {
 type SharedReadResult = std::result::Result<Vec<u8>, SharedError>;
 type InFlightReads = HashMap<ReadKey, watch::Receiver<Option<SharedReadResult>>>;
 
+#[derive(Debug, Default)]
+struct DeviceConnectState {
+    waiters: usize,
+    initiated_connect: bool,
+    next_withdrawal_id: u64,
+    pending_withdrawal: Option<(u64, watch::Receiver<bool>)>,
+}
+
+struct ConnectGuard<D, DFut>
+where
+    D: FnOnce() -> DFut + Send,
+    DFut: Future<Output = ()> + Send + 'static,
+{
+    state: Arc<Mutex<DeviceConnectState>>,
+    start_disconnect: Option<D>,
+    active: bool,
+}
+
+impl<D, DFut> ConnectGuard<D, DFut>
+where
+    D: FnOnce() -> DFut + Send,
+    DFut: Future<Output = ()> + Send + 'static,
+{
+    fn mark_succeeded(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut guard = self.state.lock().unwrap();
+        guard.waiters = guard.waiters.saturating_sub(1);
+        guard.initiated_connect = false;
+    }
+
+    fn cancel_before_connect(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut guard = self.state.lock().unwrap();
+        guard.waiters = guard.waiters.saturating_sub(1);
+        if guard.waiters == 0 {
+            guard.initiated_connect = false;
+        }
+    }
+
+    fn finish_failed(&mut self) -> Option<watch::Receiver<bool>> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        let mut guard = self.state.lock().unwrap();
+        guard.waiters = guard.waiters.saturating_sub(1);
+        if guard.waiters == 0 && guard.initiated_connect {
+            guard.initiated_connect = false;
+            guard.next_withdrawal_id += 1;
+            let withdrawal_id = guard.next_withdrawal_id;
+            let (tx, rx) = watch::channel(false);
+            guard.pending_withdrawal = Some((withdrawal_id, rx.clone()));
+            let state = self.state.clone();
+            let disconnect_fut = (self.start_disconnect.take().expect("called once"))();
+            drop(guard);
+
+            tokio::spawn(async move {
+                struct WithdrawalCleanup {
+                    state: Arc<Mutex<DeviceConnectState>>,
+                    withdrawal_id: u64,
+                    tx: watch::Sender<bool>,
+                }
+
+                impl Drop for WithdrawalCleanup {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.state.lock()
+                            && guard
+                                .pending_withdrawal
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == self.withdrawal_id)
+                        {
+                            guard.pending_withdrawal = None;
+                        }
+                        let _ = self.tx.send(true);
+                    }
+                }
+
+                let _cleanup = WithdrawalCleanup {
+                    state,
+                    withdrawal_id,
+                    tx,
+                };
+                disconnect_fut.await;
+            });
+
+            Some(rx)
+        } else {
+            None
+        }
+    }
+}
+
+impl<D, DFut> Drop for ConnectGuard<D, DFut>
+where
+    D: FnOnce() -> DFut + Send,
+    DFut: Future<Output = ()> + Send + 'static,
+{
+    fn drop(&mut self) {
+        let _ = self.finish_failed();
+    }
+}
+
 /// Shared per-`Manager` BlueZ session coordination state.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
@@ -50,6 +158,7 @@ pub(crate) struct SessionState {
     session_read_semaphore: Arc<Semaphore>,
     device_read_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
     in_flight_reads: Arc<Mutex<InFlightReads>>,
+    connect_states: Arc<Mutex<HashMap<DeviceId, Weak<Mutex<DeviceConnectState>>>>>,
 }
 
 impl SessionState {
@@ -59,6 +168,7 @@ impl SessionState {
             session_read_semaphore: Arc::new(Semaphore::new(MAX_SESSION_CONCURRENT_READS)),
             device_read_semaphores: Arc::new(Mutex::new(HashMap::new())),
             in_flight_reads: Arc::new(Mutex::new(HashMap::new())),
+            connect_states: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -79,6 +189,100 @@ impl SessionState {
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_READS_PER_DEVICE));
         semaphores.insert(device.clone(), Arc::downgrade(&semaphore));
         semaphore
+    }
+
+    fn device_connect_state(&self, device: &DeviceId) -> Arc<Mutex<DeviceConnectState>> {
+        let mut states = self.connect_states.lock().unwrap();
+        if let Some(existing) = states.get(device).and_then(Weak::upgrade) {
+            return existing;
+        }
+        states.retain(|_, weak| weak.strong_count() > 0);
+        let state = Arc::new(Mutex::new(DeviceConnectState::default()));
+        states.insert(device.clone(), Arc::downgrade(&state));
+        state
+    }
+
+    /// Coordinates per-device `connect()` attempts so that cancelling or failing the last
+    /// caller of a freshly initiated connection withdraws it via `start_disconnect`, while
+    /// preserving already-connected links, concurrent waiters, and immediate retries.
+    pub(crate) async fn connect_coordinated<IC, ICFut, F, C, CFut, D, DFut>(
+        &self,
+        device: &DeviceId,
+        mut is_connected: IC,
+        mut on_fresh_connect: F,
+        start_connect: C,
+        start_disconnect: D,
+    ) -> Result<()>
+    where
+        IC: FnMut() -> ICFut,
+        ICFut: Future<Output = Result<bool>> + Send,
+        F: FnMut() -> Result<()>,
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = Result<()>> + Send,
+        D: FnOnce() -> DFut + Send,
+        DFut: Future<Output = ()> + Send + 'static,
+    {
+        let state = self.device_connect_state(device);
+
+        let is_fresh_connect = loop {
+            let pending_withdrawal = {
+                let mut guard = state.lock().unwrap();
+                if let Some((_, rx)) = &guard.pending_withdrawal {
+                    Some(rx.clone())
+                } else if guard.waiters > 0 {
+                    guard.waiters += 1;
+                    break false;
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut rx) = pending_withdrawal {
+                let _ = rx.wait_for(|&done| done).await;
+                continue;
+            }
+
+            let already_connected = is_connected().await?;
+
+            let mut guard = state.lock().unwrap();
+            if guard.pending_withdrawal.is_some() {
+                continue;
+            }
+            if guard.waiters > 0 {
+                guard.waiters += 1;
+                break false;
+            }
+            guard.waiters = 1;
+            if !already_connected {
+                guard.initiated_connect = true;
+                break true;
+            }
+            break false;
+        };
+
+        let mut connect_guard = ConnectGuard {
+            state,
+            start_disconnect: Some(start_disconnect),
+            active: true,
+        };
+
+        if is_fresh_connect && let Err(err) = on_fresh_connect() {
+            connect_guard.cancel_before_connect();
+            return Err(err);
+        }
+
+        match start_connect().await {
+            Ok(()) => {
+                connect_guard.mark_succeeded();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(mut rx) = connect_guard.finish_failed() {
+                    let _ = rx.wait_for(|&done| done).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Executes a GATT characteristic or descriptor read with single-flight coalescing per
@@ -387,5 +591,268 @@ mod tests {
             max_active.load(Ordering::SeqCst),
             MAX_CONCURRENT_READS_PER_DEVICE
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_sole_connect_triggers_withdrawal_disconnect() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_01", 1)
+            .service()
+            .device();
+
+        let connect_started = Arc::new(Notify::new());
+        let disconnect_called = Arc::new(Notify::new());
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+
+        let s = state.clone();
+        let d = device_id.clone();
+        let started = connect_started.clone();
+        let dc_notify = disconnect_called.clone();
+        let dc_count = disconnect_count.clone();
+        let handle = tokio::spawn(async move {
+            let _ = s
+                .connect_coordinated(
+                    &d,
+                    || async { Ok(false) },
+                    || Ok(()),
+                    || async move {
+                        started.notify_one();
+                        futures::future::pending::<Result<()>>().await
+                    },
+                    move || async move {
+                        dc_count.fetch_add(1, Ordering::SeqCst);
+                        dc_notify.notify_one();
+                    },
+                )
+                .await;
+        });
+
+        connect_started.notified().await;
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(Duration::from_millis(200), disconnect_called.notified())
+            .await
+            .expect("withdrawal disconnect should run when sole connect is dropped");
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_one_of_two_concurrent_connect_waiters_does_not_disconnect() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_02", 1)
+            .service()
+            .device();
+
+        let first_started = Arc::new(Notify::new());
+        let second_started = Arc::new(Notify::new());
+        let second_release = Arc::new(Notify::new());
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+
+        let s1 = state.clone();
+        let d1 = device_id.clone();
+        let started1 = first_started.clone();
+        let dc1 = disconnect_count.clone();
+        let first = tokio::spawn(async move {
+            let _ = s1
+                .connect_coordinated(
+                    &d1,
+                    || async { Ok(false) },
+                    || Ok(()),
+                    || async move {
+                        started1.notify_one();
+                        futures::future::pending::<Result<()>>().await
+                    },
+                    move || async move {
+                        dc1.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+        });
+
+        first_started.notified().await;
+
+        let s2 = state.clone();
+        let d2 = device_id.clone();
+        let started2 = second_started.clone();
+        let release2 = second_release.clone();
+        let dc2 = disconnect_count.clone();
+        let second = tokio::spawn(async move {
+            s2.connect_coordinated(
+                &d2,
+                || async { Ok(false) },
+                || Ok(()),
+                || async move {
+                    started2.notify_one();
+                    release2.notified().await;
+                    Ok(())
+                },
+                move || async move {
+                    dc2.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        second_started.notified().await;
+        // Abort the first waiter while the second is still active.
+        first.abort();
+        let _ = first.await;
+        tokio::task::yield_now().await;
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
+
+        second_release.notify_one();
+        second.await.unwrap().unwrap();
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn immediate_retry_waits_for_withdrawal_disconnect_to_finish() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_03", 1)
+            .service()
+            .device();
+
+        let connect_started = Arc::new(Notify::new());
+        let disconnect_started = Arc::new(Notify::new());
+        let disconnect_release = Arc::new(Notify::new());
+        let retry_connect_started = Arc::new(AtomicUsize::new(0));
+        let disconnect_finished = Arc::new(AtomicUsize::new(0));
+
+        let s1 = state.clone();
+        let d1 = device_id.clone();
+        let c_started = connect_started.clone();
+        let dc_started = disconnect_started.clone();
+        let dc_release = disconnect_release.clone();
+        let dc_finished = disconnect_finished.clone();
+        let first = tokio::spawn(async move {
+            let _ = s1
+                .connect_coordinated(
+                    &d1,
+                    || async { Ok(false) },
+                    || Ok(()),
+                    || async move {
+                        c_started.notify_one();
+                        futures::future::pending::<Result<()>>().await
+                    },
+                    move || async move {
+                        dc_started.notify_one();
+                        dc_release.notified().await;
+                        dc_finished.store(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+        });
+
+        connect_started.notified().await;
+        first.abort();
+        let _ = first.await;
+
+        disconnect_started.notified().await;
+
+        let retry_state = state.clone();
+        let retry_device = device_id.clone();
+        let retry_started = retry_connect_started.clone();
+        let dc_finished_check = disconnect_finished.clone();
+        let retry = tokio::spawn(async move {
+            retry_state
+                .connect_coordinated(
+                    &retry_device,
+                    || async { Ok(false) },
+                    || Ok(()),
+                    || async move {
+                        assert_eq!(
+                            dc_finished_check.load(Ordering::SeqCst),
+                            1,
+                            "retry connect must not start before withdrawal disconnect completes"
+                        );
+                        retry_started.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || async {},
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(retry_connect_started.load(Ordering::SeqCst), 0);
+
+        disconnect_release.notify_one();
+        retry.await.unwrap().unwrap();
+        assert_eq!(retry_connect_started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn service_discovery_timeout_triggers_withdrawal_disconnect() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_04", 1)
+            .service()
+            .device();
+
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+        let dc = disconnect_count.clone();
+        let err = state
+            .connect_coordinated(
+                &device_id,
+                || async { Ok(false) },
+                || Ok(()),
+                || async { Err(bluez_async::BluetoothError::ServiceDiscoveryTimedOut.into()) },
+                move || async move {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            bluez_async::BluetoothError::ServiceDiscoveryTimedOut.to_string()
+        );
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_connect_when_already_connected_does_not_disconnect() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_05", 1)
+            .service()
+            .device();
+
+        let connect_started = Arc::new(Notify::new());
+        let fresh_cleared = Arc::new(AtomicUsize::new(0));
+        let disconnect_count = Arc::new(AtomicUsize::new(0));
+
+        let s = state.clone();
+        let d = device_id.clone();
+        let started = connect_started.clone();
+        let cleared = fresh_cleared.clone();
+        let dc = disconnect_count.clone();
+        let handle = tokio::spawn(async move {
+            let _ = s
+                .connect_coordinated(
+                    &d,
+                    || async { Ok(true) },
+                    || {
+                        cleared.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || async move {
+                        started.notify_one();
+                        futures::future::pending::<Result<()>>().await
+                    },
+                    move || async move {
+                        dc.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+        });
+
+        connect_started.notified().await;
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fresh_cleared.load(Ordering::SeqCst), 0);
+        assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
     }
 }

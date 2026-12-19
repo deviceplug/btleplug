@@ -1,9 +1,10 @@
 use super::{
-    Peripheral, advertisement_data_type, parse_advertised_name, parse_service_data,
-    should_accept_name,
+    MAX_ADVERTISED_SERVICES, Peripheral, add_advertised_services, advertisement_data_type,
+    parse_advertised_name, parse_service_data, should_accept_name,
 };
 use crate::api::BDAddr;
 use crate::api::bleuuid::{uuid_from_u16, uuid_from_u32};
+use std::collections::HashSet;
 use std::sync::Weak;
 
 #[test]
@@ -38,6 +39,39 @@ fn display_escapes_control_characters_in_name() {
         peripheral.to_string(),
         "01:02:03:04:05:06 \"Bob's\\n INFO \\u{1b}[2K\""
     );
+}
+
+#[test]
+fn advertised_services_are_unioned() {
+    let battery = uuid_from_u16(0x180F);
+    let device_information = uuid_from_u16(0x180A);
+    let mut tracked = HashSet::new();
+
+    assert!(add_advertised_services(&mut tracked, [battery]));
+    assert!(add_advertised_services(
+        &mut tracked,
+        [battery, device_information]
+    ));
+    assert!(!add_advertised_services(&mut tracked, [device_information]));
+    assert_eq!(tracked, HashSet::from([battery, device_information]));
+}
+
+#[test]
+fn advertised_services_are_bounded() {
+    let mut tracked = HashSet::new();
+    let first = (0..MAX_ADVERTISED_SERVICES as u32 - 1).map(uuid_from_u32);
+    assert!(add_advertised_services(&mut tracked, first));
+
+    // Only one more fits.
+    let fits = uuid_from_u32(u32::MAX - 1);
+    let dropped = uuid_from_u32(u32::MAX);
+    assert!(add_advertised_services(&mut tracked, [fits, dropped]));
+    assert!(!add_advertised_services(&mut tracked, [dropped]));
+
+    assert_eq!(tracked.len(), MAX_ADVERTISED_SERVICES);
+    assert!(tracked.contains(&uuid_from_u32(0)));
+    assert!(tracked.contains(&fits));
+    assert!(!tracked.contains(&dropped));
 }
 
 #[test]

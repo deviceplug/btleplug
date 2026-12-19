@@ -100,6 +100,11 @@ struct Shared {
     class: RwLock<Option<u32>>,
 }
 
+/// Upper bound on the advertised service UUIDs tracked per peripheral. They are a union over
+/// every advertisement received, so a device that keeps advertising new UUIDs would otherwise
+/// grow the set, and each `ServicesAdvertisement` event copied from it, without limit.
+const MAX_ADVERTISED_SERVICES: usize = 1024;
+
 struct AdvertisedName {
     value: String,
     is_complete: bool,
@@ -115,6 +120,22 @@ fn parse_advertised_name(data: &[u8], is_complete: bool) -> Option<AdvertisedNam
 
 fn should_accept_name(has_complete_name: bool, new_name_is_complete: bool) -> bool {
     !has_complete_name || new_name_is_complete
+}
+
+/// Adds the advertised service UUIDs to the tracked ones, ignoring new UUIDs once
+/// `MAX_ADVERTISED_SERVICES` are tracked. Returns whether any UUID was added.
+fn add_advertised_services(
+    tracked: &mut HashSet<Uuid>,
+    advertised: impl IntoIterator<Item = Uuid>,
+) -> bool {
+    let mut added = false;
+    for uuid in advertised {
+        if tracked.len() >= MAX_ADVERTISED_SERVICES {
+            break;
+        }
+        added |= tracked.insert(uuid);
+    }
+    added
 }
 
 impl Peripheral {
@@ -295,10 +316,12 @@ impl Peripheral {
 
                 // In all likelihood we've already seen all the advertised services before so lets
                 // check to see if we can avoid taking the write lock and emitting an event...
-                for uuid in &services {
-                    if !services_guard_ro.contains(&utils::to_uuid(&uuid)) {
-                        found_new_service = true;
-                        break;
+                if services_guard_ro.len() < MAX_ADVERTISED_SERVICES {
+                    for uuid in &services {
+                        if !services_guard_ro.contains(&utils::to_uuid(&uuid)) {
+                            found_new_service = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -310,15 +333,17 @@ impl Peripheral {
                 // service IDs that may be part of this advertisement into one single list with
                 // a consistent (128bit) format. Considering that we don't practically know
                 // whether the aggregate list is ever complete we always union the IDs with the
-                // IDs already tracked.
-                for uuid in services {
-                    services_guard.insert(utils::to_uuid(&uuid));
+                // IDs already tracked. The number of tracked IDs is bounded, so the event is
+                // only emitted if this advertisement actually added one.
+                let advertised = services.into_iter().map(|uuid| utils::to_uuid(&uuid));
+                if add_advertised_services(&mut services_guard, advertised) {
+                    let event_services = services_guard.iter().copied().collect();
+                    drop(services_guard);
+                    self.emit_event(CentralEvent::ServicesAdvertisement {
+                        id: self.shared.address.into(),
+                        services: event_services,
+                    });
                 }
-
-                self.emit_event(CentralEvent::ServicesAdvertisement {
-                    id: self.shared.address.into(),
-                    services: services_guard.iter().copied().collect(),
-                });
             }
         }
 

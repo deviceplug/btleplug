@@ -533,11 +533,9 @@ define_class!(
             if error.is_none() {
                 let services = unsafe { peripheral.services() }.unwrap_or_default();
                 for s in services {
-                    // go ahead and ask for characteristics and other services
-                    unsafe {
-                        peripheral.discoverCharacteristics_forService(None, &s);
-                        peripheral.discoverIncludedServices_forService(None, &s);
-                    }
+                    // Primary services are already enumerated here and secondary
+                    // services are not exposed, so skip included-service discovery.
+                    unsafe { peripheral.discoverCharacteristics_forService(None, &s) };
 
                     // Create the map entry we'll need to export.
                     let raw_uuid = unsafe { s.UUID() };
@@ -552,27 +550,6 @@ define_class!(
                 services: service_map,
                 error: error.map(|e| e.localizedDescription().to_string()),
             });
-        }
-
-        #[unsafe(method(peripheral:didDiscoverIncludedServicesForService:error:))]
-        fn delegate_peripheral_diddiscoverincludedservicesforservice_error(
-            &self,
-            peripheral: &CBPeripheral,
-            service: &CBService,
-            error: Option<&NSError>,
-        ) {
-            trace!(
-                "delegate_peripheral_diddiscoverincludedservicesforservice_error {} {} {}",
-                peripheral_debug(peripheral),
-                service_debug(service),
-                localized_description(error)
-            );
-            if error.is_none() {
-                let includes = unsafe { service.includedServices() }.unwrap_or_default();
-                for s in includes {
-                    unsafe { peripheral.discoverCharacteristics_forService(None, &s) };
-                }
-            }
         }
 
         #[unsafe(method(peripheral:didDiscoverCharacteristicsForService:error:))]

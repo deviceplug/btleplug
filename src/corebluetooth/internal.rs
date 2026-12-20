@@ -1370,13 +1370,13 @@ impl CoreBluetoothInternal {
     ) {
         trace!("Got connection fail event!");
         let error = error_description.unwrap_or(String::from("Connection failed"));
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            if peripheral.on_connection_failed(peripheral_uuid, error) {
-                unsafe {
-                    self.manager
-                        .connectPeripheral_options(&peripheral.peripheral, None)
-                };
-            }
+        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid)
+            && peripheral.on_connection_failed(peripheral_uuid, error)
+        {
+            unsafe {
+                self.manager
+                    .connectPeripheral_options(&peripheral.peripheral, None)
+            };
         }
     }
 

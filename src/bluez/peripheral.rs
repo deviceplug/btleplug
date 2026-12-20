@@ -337,7 +337,7 @@ impl api::Peripheral for Peripheral {
         let session = self.session.clone();
         let id = characteristic_info.id;
         self.state
-            .read_coalesced(
+            .read_serialized(
                 &self.device,
                 ReadKey::Characteristic(id.clone()),
                 || async move { Ok(session.read_characteristic_value(&id).await?) },
@@ -385,7 +385,7 @@ impl api::Peripheral for Peripheral {
         let session = self.session.clone();
         let id = descriptor_info.id;
         self.state
-            .read_coalesced(
+            .read_serialized(
                 &self.device,
                 ReadKey::Descriptor(id.clone()),
                 || async move { Ok(session.read_descriptor_value(&id).await?) },

@@ -294,6 +294,7 @@ struct PeripheralInternal {
     pub event_sender: Sender<PeripheralEventInternal>,
     pub disconnected_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub connected_future_state: VecDeque<CoreBluetoothReplyStateShared>,
+    deferred_connect_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub services_discovered_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub read_rssi_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub write_without_response_queue: VecDeque<PendingWriteWithoutResponse>,
@@ -332,6 +333,7 @@ impl PeripheralInternal {
             services: HashMap::new(),
             event_sender,
             connected_future_state: VecDeque::with_capacity(2),
+            deferred_connect_future_state: VecDeque::with_capacity(2),
             disconnected_future_state: VecDeque::with_capacity(2),
             services_discovered_future_state: VecDeque::with_capacity(2),
             read_rssi_future_state: VecDeque::with_capacity(4),
@@ -628,7 +630,7 @@ impl PeripheralInternal {
         peripheral_uuid: Uuid,
         event_sender: &Sender<CoreBluetoothEvent>,
     ) -> bool {
-        if self.cancelling_connect && self.connected_future_state.is_empty() {
+        if self.cancelling_connect {
             debug!(
                 "Cancelling late connection callback after connect() cancellation for peripheral {}",
                 peripheral_uuid
@@ -656,8 +658,8 @@ impl PeripheralInternal {
         false
     }
 
-    fn on_connection_failed(&mut self, peripheral_uuid: Uuid, error: String) {
-        self.cancelling_connect = false;
+    fn on_connection_failed(&mut self, peripheral_uuid: Uuid, error: String) -> bool {
+        let was_cancelling = std::mem::replace(&mut self.cancelling_connect, false);
         let disconnect_reply = CoreBluetoothReply::Err("Device disconnected".to_string());
         for future in self.disconnected_future_state.drain(..) {
             future.lock().unwrap().set_reply(disconnect_reply.clone());
@@ -670,12 +672,30 @@ impl PeripheralInternal {
         } else {
             self.complete_connect(CoreBluetoothReply::Err(error));
         }
+        was_cancelling && self.start_deferred_connect()
+    }
+
+    fn start_deferred_connect(&mut self) -> bool {
+        if self.deferred_connect_future_state.is_empty() {
+            return false;
+        }
+        self.connected_future_state
+            .append(&mut self.deferred_connect_future_state);
+        true
     }
 
     /// Removes `fut` from `connected_future_state`. Returns `true` if that
     /// removed the last waiter while CoreBluetooth is still connecting, meaning
     /// the caller should invoke `cancelPeripheralConnection`.
     fn cancel_connect_waiter(&mut self, fut: &CoreBluetoothReplyStateShared) -> bool {
+        if let Some(pos) = self
+            .deferred_connect_future_state
+            .iter()
+            .position(|queued| Arc::ptr_eq(queued, fut))
+        {
+            self.deferred_connect_future_state.remove(pos);
+            return false;
+        }
         let Some(pos) = self
             .connected_future_state
             .iter()
@@ -703,6 +723,7 @@ impl PeripheralInternal {
         for future in self.disconnected_future_state.drain(..) {
             future.lock().unwrap().set_reply(disconnect_reply.clone());
         }
+        self.start_deferred_connect();
         true
     }
 
@@ -888,6 +909,7 @@ impl PeripheralInternal {
         for queue in [
             &mut self.disconnected_future_state,
             &mut self.connected_future_state,
+            &mut self.deferred_connect_future_state,
             &mut self.services_discovered_future_state,
         ] {
             for future in queue.drain(..) {
@@ -1349,7 +1371,12 @@ impl CoreBluetoothInternal {
         trace!("Got connection fail event!");
         let error = error_description.unwrap_or(String::from("Connection failed"));
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            peripheral.on_connection_failed(peripheral_uuid, error);
+            if peripheral.on_connection_failed(peripheral_uuid, error) {
+                unsafe {
+                    self.manager
+                        .connectPeripheral_options(&peripheral.peripheral, None)
+                };
+            }
         }
     }
 
@@ -1382,6 +1409,12 @@ impl CoreBluetoothInternal {
         trace!("Got disconnect event!");
         if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
             if peripheral.finish_cancelled_connect_disconnect() {
+                if !peripheral.connected_future_state.is_empty() {
+                    unsafe {
+                        self.manager
+                            .connectPeripheral_options(&peripheral.peripheral, None)
+                    };
+                }
                 return;
             }
             if let Err(e) = peripheral
@@ -1517,9 +1550,12 @@ impl CoreBluetoothInternal {
         trace!("Trying to connect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
             trace!("Connecting peripheral!");
-            p.cancelling_connect = false;
-            p.connected_future_state.push_back(fut);
-            unsafe { self.manager.connectPeripheral_options(&p.peripheral, None) };
+            if p.cancelling_connect {
+                p.deferred_connect_future_state.push_back(fut);
+            } else {
+                p.connected_future_state.push_back(fut);
+                unsafe { self.manager.connectPeripheral_options(&p.peripheral, None) };
+            }
         } else {
             fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
                 "Peripheral no longer available".into(),

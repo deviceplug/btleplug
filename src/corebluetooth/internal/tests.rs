@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "retry_tests.rs"]
+mod retry_tests;
 use futures::StreamExt;
 use objc2::{DefinedClass, define_class};
 use objc2_core_bluetooth::{

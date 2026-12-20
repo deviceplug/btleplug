@@ -1,3 +1,109 @@
+# 0.13.7 (2026-12-20)
+
+## Bugfixes
+
+### Cross-Platform / API
+- Increase CoreBluetooth and WinRT broadcast channel capacities (`events_channel`
+  from 16 to 1024 and `notifications_channel` from 16 to 256) and log a warning
+  with the skipped count when a stream lags instead of silently dropping events
+  or notifications. (#519)
+- Fix `BDAddr::from_str_no_delim` panicking on 12-byte non-ASCII UTF-8 strings
+  that straddle 2-byte boundaries; it now returns
+  `ParseBDAddrError::IncorrectByteCount`. (#565, fixes #564)
+- Escape untrusted device names in CoreBluetooth trace logs (`peripheral_debug`)
+  and Windows `Peripheral` `Display` formatting so device names cannot inject
+  newlines or terminal escape sequences. (#565, fixes #540)
+
+### Linux (`bluez`)
+- Request `Transport::Le` unconditionally in `start_scan()` instead of
+  `Transport::Auto`, preventing interleaved classic BR/EDR inquiries that caused
+  missed LE advertisements and blocked classic Bluetooth operations on dual-mode
+  adapters. (#509)
+- Avoid unnecessary `get_device_info()` D-Bus round-trips in `central_events()`
+  by deriving `PeripheralId` directly from signal `DeviceId`s and emitting
+  `DeviceDiscovered` unconditionally. (#565, fixes #558)
+- Index discovered characteristics by `CharacteristicId` under a single `RwLock`
+  for O(1) notification lookup without mutex contention across streams. (#565,
+  fixes #559)
+- Serialize concurrent reads per attribute, cap in-flight reads per device (8) and
+  per session (64), and bound concurrent descriptor lookups in
+  `discover_services()` (8 per peripheral, 32 per session) while propagating
+  descriptor lookup errors so slow peripherals cannot exhaust `dbus-daemon`'s
+  pending-reply limit. (#565, fixes #560, #561)
+- Clear cached GATT services on `disconnect()` and at the start of `connect()`
+  so reconnects cannot route operations to stale D-Bus object paths. (#565,
+  fixes #562)
+- Cancel in-progress `connect()` attempts when the last caller's future is
+  dropped or service discovery times out, preserving already-connected links and
+  gating immediate retries until withdrawal completes. (#565, fixes #563)
+
+### macOS / iOS (`corebluetooth`)
+- Preserve FIFO ordering for `WriteType::WithoutResponse` and sweep/skip
+  abandoned queued writes whose caller dropped their future. (#565, fixes #541,
+  #542)
+- Emit `CentralEvent::DeviceConnected` from the adapter event loop before waking
+  `connect()` waiters, remove duplicate caller-side connect/disconnect event
+  emissions, reply immediately on `disconnect()` when already disconnected,
+  return `Error::NotConnected` on `read_rssi()` and `discover_services()` when
+  disconnected, and drain queued disconnect waiters on connection failure.
+  (#565, fixes #536, #544, #546)
+- Cancel in-progress `connect()` when the last caller's future is dropped and
+  defer immediate connection retries until cancellation completes. (#565, fixes
+  #563)
+- Reattach still-held `Peripheral` handles and their notification streams across
+  disconnects and `clear_peripherals()` upon rediscovery or
+  `retrieve_peripherals()`. (#565, fixes #545)
+- Stop scanning immediately when the last `Adapter` and `events()` stream drop,
+  even while a `Peripheral` handle is still held. (#565, fixes #543)
+- Guard nullable `CBCharacteristic.service` and `CBDescriptor.characteristic`
+  back-pointers in write and descriptor callbacks instead of panicking on nil.
+  (#565, fixes #535)
+- Bound per-peripheral `manufacturer_data` and `service_data` maps at 64
+  entries, remove redundant included-service discovery, and track undiscovered
+  characteristics in O(1) to avoid O(m²) rescans during descriptor discovery.
+  (#565, fixes #537, #538, #539)
+
+### Windows (`winrtble`)
+- Apply the 5-second timeout to cached GATT characteristic and descriptor
+  fallback queries (returning `Error::TimedOut`) and call
+  `IAsyncOperation::Cancel()` on timeout or caller drop. (#521)
+- Unify generation-tagged connection and discovery cancellation lifecycle: gate
+  `ConnectionStatusChanged` and `MaxPduSizeChanged` callbacks by active attempt
+  generation (with fallible `MaxPduSize()` handling), track pre-install link
+  loss, drop stale disconnected `BLEDevice` handles on reconnect, and race
+  `connect()` and `discover_services()` against disconnect and link-loss
+  signals. (#565, fixes #548, #550, #551, #553, #554, #555)
+- Map `GattCommunicationStatus::Unreachable` to `Error::NotConnected` during
+  characteristic and descriptor discovery without caching incomplete services,
+  and retain and close replaced `GattDeviceService` handles on rediscovery so
+  Windows tears down the BLE link cleanly. (#565, fixes #552, #557)
+- Lazily allocate `ble_services` and the notification broadcast channel on first
+  use, bound per-peripheral advertised service UUIDs at 1024 entries, and evict
+  least-recently-matched entries in the scan-response `MatchCache` instead of
+  rejecting all new addresses once full. (#565, fixes #547, #549, #556)
+
+### Android (`droidplug`)
+- Lazily create the Java `Peripheral` object and JNI global reference on first
+  GATT use so scanning rotating addresses cannot exhaust ART's JNI global
+  reference table, and bound JNI local references per service, characteristic,
+  and descriptor in `discover_services()`. (#565, fixes #524, #527)
+- Replace unchecked `JByteArray::from_raw` casts in scan result parsing with
+  checked `cast_local`, and gate `ScanResult.getTxPower()` on Android API 26+
+  (falling back to `ScanRecord.getTxPowerLevel()`) so scanning works on API
+  24/25. (#565, fixes #531, #534)
+- Close `BluetoothGatt` before dispatching `STATE_DISCONNECTED`, ignore
+  callbacks from superseded `BluetoothGatt` clients, unblock `disconnect()`
+  during in-flight GATT operations, and cancel timed-out or dropped `connect()`
+  attempts without leaking links. (#565, fixes #523, #530, #563)
+- Drain the Java command queue iteratively to prevent `StackOverflowError`,
+  cancel dropped JNI futures and streams, and deterministically close Java
+  wakers without relying on `finalize()`. (#565, fixes #526, #528, #529)
+- Bound `QueueStream` notifications (default 1024, drop-oldest), prune dead
+  `WeakReference` notification streams, use Android API 33+ 3-arg
+  `writeCharacteristic`/`onCharacteristicChanged` to avoid the
+  shared-characteristic value race, and carry `service_uuid` across JNI in both
+  directions. (#565, fixes #522, #525, #532, #533)
+
 # 0.13.6 (2026-12-13)
 
 ## Bugfixes

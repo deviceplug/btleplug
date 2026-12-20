@@ -824,6 +824,10 @@ class Peripheral {
         @Override
         public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onCharacteristicRead for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onCharacteristicRead",
                             () -> Peripheral.this.commandCallback.onCharacteristicRead(gatt, characteristic, status));
@@ -834,6 +838,10 @@ class Peripheral {
         @Override
         public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onCharacteristicWrite for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onCharacteristicWrite",
                             () -> Peripheral.this.commandCallback.onCharacteristicWrite(gatt, characteristic, status));
@@ -844,6 +852,10 @@ class Peripheral {
         @Override
         public void onServicesDiscovered(BluetoothGatt gatt, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onServicesDiscovered for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onServicesDiscovered",
                             () -> Peripheral.this.commandCallback.onServicesDiscovered(gatt, status));
@@ -871,6 +883,10 @@ class Peripheral {
                 service2.addCharacteristic(characteristic2);
             }
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onCharacteristicChanged for stale gatt");
+                    return;
+                }
                 Iterator<WeakReference<QueueStream<BluetoothGattCharacteristic>>> it =
                         Peripheral.this.notificationStreams.iterator();
                 while (it.hasNext()) {
@@ -887,6 +903,10 @@ class Peripheral {
         @Override
         public void onDescriptorRead(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onDescriptorRead for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onDescriptorRead",
                             () -> Peripheral.this.commandCallback.onDescriptorRead(gatt, descriptor, status));
@@ -897,6 +917,10 @@ class Peripheral {
         @Override
         public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onDescriptorWrite for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onDescriptorWrite",
                             () -> Peripheral.this.commandCallback.onDescriptorWrite(gatt, descriptor, status));
@@ -907,6 +931,10 @@ class Peripheral {
         @Override
         public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onMtuChanged for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onMtuChanged",
                             () -> Peripheral.this.commandCallback.onMtuChanged(gatt, mtu, status));
@@ -917,6 +945,10 @@ class Peripheral {
         @Override
         public void onReadRemoteRssi(BluetoothGatt gatt, int rssi, int status) {
             synchronized (Peripheral.this) {
+                if (gatt != Peripheral.this.gatt) {
+                    Log.w(TAG, "Ignoring onReadRemoteRssi for stale gatt");
+                    return;
+                }
                 if (Peripheral.this.commandCallback != null) {
                     Peripheral.this.dispatchToCommandCallback("onReadRemoteRssi",
                             () -> Peripheral.this.commandCallback.onReadRemoteRssi(gatt, rssi, status));
@@ -928,6 +960,10 @@ class Peripheral {
         public void onConnectionUpdated(BluetoothGatt gatt, int interval, int latency, int timeout, int status) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 synchronized (Peripheral.this) {
+                    if (gatt != Peripheral.this.gatt) {
+                        Log.w(TAG, "Ignoring onConnectionUpdated for stale gatt");
+                        return;
+                    }
                     Peripheral.this.connectionInterval = interval;
                     Peripheral.this.connectionLatency = latency;
                     Peripheral.this.supervisionTimeout = timeout;

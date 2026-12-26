@@ -18,8 +18,14 @@ import java.util.List;
 class Adapter {
     private long handle;
     private final Callback callback = new Callback();
+    // volatile: the setter and startScan can run on different threads.
+    private volatile int scanMode = ScanSettings.SCAN_MODE_LOW_POWER;
 
     public Adapter() {}
+
+    public void setScanMode(int scanMode) {
+        this.scanMode = scanMode;
+    }
 
     @SuppressLint("MissingPermission")
     public void startScan(ScanFilter filter) {
@@ -40,11 +46,13 @@ class Adapter {
         if (Build.VERSION.SDK_INT >= 26) {
             settings = new ScanSettings.Builder()
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                    .setScanMode(this.scanMode)
                     .setLegacy(false)
                     .build();
         } else {
             settings = new ScanSettings.Builder()
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                    .setScanMode(this.scanMode)
                     .build();
         }
         BluetoothLeScanner scanner = bluetoothAdapter.getBluetoothLeScanner();

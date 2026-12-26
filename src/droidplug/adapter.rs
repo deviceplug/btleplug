@@ -16,7 +16,7 @@ use futures::stream::Stream;
 use jni::{
     Env, jni_sig, jni_str,
     objects::{Global, JObject, JString},
-    sys::jboolean,
+    sys::{jboolean, jint},
 };
 use std::{
     fmt::{Debug, Formatter},
@@ -24,6 +24,17 @@ use std::{
     str::FromStr,
     sync::Arc,
 };
+
+/// The power and latency trade-off of a scan. See `android.bluetooth.le.ScanSettings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanMode {
+    /// Listens for a small part of the time. This is the default.
+    LowPower,
+    /// Listens more often than [`ScanMode::LowPower`].
+    Balanced,
+    /// Listens continuously and uses the most power.
+    LowLatency,
+}
 
 #[derive(Clone)]
 pub struct Adapter {
@@ -55,6 +66,24 @@ impl Adapter {
             unsafe { env.set_rust_field(&obj, jni_str!("handle"), adapter.clone()) }?;
 
             Ok(adapter)
+        })
+    }
+
+    /// Sets the Android scan mode. Takes effect on the next [`Central::start_scan`].
+    pub fn set_scan_mode(&self, mode: ScanMode) -> Result<()> {
+        let mode: jint = match mode {
+            ScanMode::LowPower => 0,
+            ScanMode::Balanced => 1,
+            ScanMode::LowLatency => 2,
+        };
+        jvm()?.attach_current_thread(|env| {
+            env.call_method(
+                self.internal.as_obj(),
+                jni_str!("setScanMode"),
+                jni_sig!("(I)V"),
+                &[mode.into()],
+            )?;
+            Ok(())
         })
     }
 

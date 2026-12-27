@@ -27,6 +27,9 @@ class Adapter {
         if (bluetoothAdapter == null) {
           throw new NoBluetoothAdapterException();
         }
+        if (!bluetoothAdapter.isEnabled()) {
+          throw new RuntimeException("Bluetooth is off");
+        }
 
         ArrayList<android.bluetooth.le.ScanFilter> filters = null;
         String[] uuids = filter.getUuids();

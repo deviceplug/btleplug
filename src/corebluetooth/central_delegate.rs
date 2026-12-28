@@ -946,32 +946,15 @@ fn get_characteristic_value(characteristic: &CBCharacteristic) -> Vec<u8> {
 fn get_descriptor_value(descriptor: &CBDescriptor) -> Vec<u8> {
     trace!("Getting data!");
     let v = unsafe { descriptor.value() }.map(|value| {
-        let mut clazz = value.class();
-        // Find the root class until we reach NSObject
-        while let Some(superclass) = clazz.superclass() {
-            if superclass == NSObject::class() {
-                break;
-            }
-            clazz = superclass;
-        }
-
-        match clazz.name().to_bytes() {
-            b"NSString" => {
-                let d: Retained<NSString> = value.downcast().unwrap();
-                d.to_string().into_bytes()
-            }
-            b"NSData" => {
-                let d: Retained<NSData> = value.downcast().unwrap();
-                d.to_vec()
-            }
-            b"NSNumber" => {
-                let d: Retained<NSNumber> = value.downcast().unwrap();
-                d.stringValue().to_string().into_bytes()
-            }
-            _ => {
-                error!("Unknown descriptor value class: {:?}", clazz);
-                Vec::new()
-            }
+        if let Some(s) = value.downcast_ref::<NSString>() {
+            s.to_string().into_bytes()
+        } else if let Some(d) = value.downcast_ref::<NSData>() {
+            d.to_vec()
+        } else if let Some(n) = value.downcast_ref::<NSNumber>() {
+            n.stringValue().to_string().into_bytes()
+        } else {
+            error!("Unknown descriptor value class: {:?}", value.class());
+            Vec::new()
         }
     });
     trace!("BluetoothGATTDescriptor::get_value -> {:?}", v);

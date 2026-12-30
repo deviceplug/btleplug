@@ -5,18 +5,22 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+/// Maximum number of concurrent `get_descriptors()` D-Bus calls per device.
+const MAX_DESCRIPTOR_LOOKUPS_PER_DEVICE: usize = 8;
+
 /// Maximum number of concurrent `get_descriptors()` D-Bus calls across the entire `Manager`
 /// session, keeping pending replies well below `dbus-daemon`'s default limit of 128 even when
 /// multiple peripherals run `discover_services()` concurrently.
 const MAX_SESSION_DESCRIPTOR_LOOKUPS: usize = 32;
 
-/// Maximum number of concurrent in-flight D-Bus read calls (`ReadValue`) per device.
-const MAX_CONCURRENT_READS_PER_DEVICE: usize = 8;
+/// Maximum number of concurrent in-flight GATT D-Bus calls (`ReadValue`, `WriteValue`,
+/// `StartNotify`, `StopNotify`) per device.
+const MAX_CONCURRENT_GATT_OPS_PER_DEVICE: usize = 8;
 
-/// Maximum number of concurrent in-flight D-Bus read calls (`ReadValue`) across the entire
-/// `Manager` session, keeping total pending replies well below `dbus-daemon`'s default limit of
-/// 128 so stalled reads cannot starve other peripherals or `disconnect()`.
-const MAX_SESSION_CONCURRENT_READS: usize = 64;
+/// Maximum number of concurrent in-flight GATT D-Bus calls across the entire `Manager` session,
+/// keeping total pending replies well below `dbus-daemon`'s default limit of 128 so stalled
+/// operations cannot starve other peripherals or `disconnect()`.
+const MAX_SESSION_CONCURRENT_GATT_OPS: usize = 64;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ReadKey {
@@ -138,8 +142,9 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
     descriptor_lookup_semaphore: Arc<Semaphore>,
-    session_read_semaphore: Arc<Semaphore>,
-    device_read_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
+    device_descriptor_lookup_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
+    session_gatt_semaphore: Arc<Semaphore>,
+    device_gatt_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
     read_locks: Arc<Mutex<ReadLocks>>,
     connect_states: Arc<Mutex<HashMap<DeviceId, Weak<Mutex<DeviceConnectState>>>>>,
 }
@@ -148,30 +153,117 @@ impl SessionState {
     pub(crate) fn new() -> Self {
         Self {
             descriptor_lookup_semaphore: Arc::new(Semaphore::new(MAX_SESSION_DESCRIPTOR_LOOKUPS)),
-            session_read_semaphore: Arc::new(Semaphore::new(MAX_SESSION_CONCURRENT_READS)),
-            device_read_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            device_descriptor_lookup_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            session_gatt_semaphore: Arc::new(Semaphore::new(MAX_SESSION_CONCURRENT_GATT_OPS)),
+            device_gatt_semaphores: Arc::new(Mutex::new(HashMap::new())),
             read_locks: Arc::new(Mutex::new(HashMap::new())),
             connect_states: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub(crate) async fn acquire_descriptor_lookup_permit(&self) -> OwnedSemaphorePermit {
-        self.descriptor_lookup_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("descriptor lookup semaphore is never closed")
-    }
-
-    fn device_read_semaphore(&self, device: &DeviceId) -> Arc<Semaphore> {
-        let mut semaphores = self.device_read_semaphores.lock().unwrap();
+    fn device_semaphore(
+        semaphores: &Mutex<HashMap<DeviceId, Weak<Semaphore>>>,
+        device: &DeviceId,
+        permits: usize,
+    ) -> Arc<Semaphore> {
+        let mut semaphores = semaphores.lock().unwrap();
         if let Some(existing) = semaphores.get(device).and_then(Weak::upgrade) {
             return existing;
         }
         semaphores.retain(|_, weak| weak.strong_count() > 0);
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_READS_PER_DEVICE));
+        let semaphore = Arc::new(Semaphore::new(permits));
         semaphores.insert(device.clone(), Arc::downgrade(&semaphore));
         semaphore
+    }
+
+    async fn acquire_permits(
+        per_device: &Mutex<HashMap<DeviceId, Weak<Semaphore>>>,
+        per_device_limit: usize,
+        session: &Arc<Semaphore>,
+        device: &DeviceId,
+    ) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+        // Acquire the per-device permit before the session permit so waiting tasks for one slow
+        // device cannot hold session permits and starve other devices.
+        let device_permit = Self::device_semaphore(per_device, device, per_device_limit)
+            .acquire_owned()
+            .await
+            .expect("device semaphore is never closed");
+        let session_permit = session
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("session semaphore is never closed");
+        (device_permit, session_permit)
+    }
+
+    async fn run_bounded<T, F, Fut>(
+        per_device: &Mutex<HashMap<DeviceId, Weak<Semaphore>>>,
+        per_device_limit: usize,
+        session: &Arc<Semaphore>,
+        device: &DeviceId,
+        task_label: &'static str,
+        start_op: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let (device_permit, session_permit) =
+            Self::acquire_permits(per_device, per_device_limit, session, device).await;
+
+        // A dropped caller must not release capacity while D-Bus still owes a reply.
+        let op = start_op();
+        tokio::spawn(async move {
+            let _guards = (device_permit, session_permit);
+            op.await
+        })
+        .await
+        .map_err(|err| Error::RuntimeError(format!("{task_label} task failed: {err}")))?
+    }
+
+    /// Bounds concurrent `get_descriptors()` D-Bus calls per device and across the `Manager`
+    /// session, retaining permits until the underlying D-Bus call finishes even if the caller
+    /// future is cancelled or timed out.
+    pub(crate) async fn lookup_descriptors<T, F, Fut>(
+        &self,
+        device: &DeviceId,
+        start_lookup: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        Self::run_bounded(
+            &self.device_descriptor_lookup_semaphores,
+            MAX_DESCRIPTOR_LOOKUPS_PER_DEVICE,
+            &self.descriptor_lookup_semaphore,
+            device,
+            "GATT descriptor lookup",
+            start_lookup,
+        )
+        .await
+    }
+
+    /// Bounds concurrent GATT D-Bus operations (`WriteValue`, `StartNotify`, `StopNotify`) per
+    /// device and across the `Manager` session, retaining permits until the D-Bus call finishes
+    /// even if the caller future is dropped.
+    pub(crate) async fn run_gatt_op<T, F, Fut>(&self, device: &DeviceId, start_op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        Self::run_bounded(
+            &self.device_gatt_semaphores,
+            MAX_CONCURRENT_GATT_OPS_PER_DEVICE,
+            &self.session_gatt_semaphore,
+            device,
+            "GATT operation",
+            start_op,
+        )
+        .await
     }
 
     fn device_connect_state(&self, device: &DeviceId) -> Arc<Mutex<DeviceConnectState>> {
@@ -292,19 +384,13 @@ impl SessionState {
         };
         let attribute_guard = lock.lock_owned().await;
 
-        // Acquire the per-device permit before the session permit so waiting tasks for one slow
-        // device cannot hold session permits and starve other devices.
-        let device_permit = self
-            .device_read_semaphore(device)
-            .acquire_owned()
-            .await
-            .expect("device read semaphore is never closed");
-        let session_permit = self
-            .session_read_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("session read semaphore is never closed");
+        let (device_permit, session_permit) = Self::acquire_permits(
+            &self.device_gatt_semaphores,
+            MAX_CONCURRENT_GATT_OPS_PER_DEVICE,
+            &self.session_gatt_semaphore,
+            device,
+        )
+        .await;
 
         // A dropped caller must not release capacity while D-Bus still owes a reply.
         let read = start_read();
@@ -332,16 +418,156 @@ mod tests {
     #[tokio::test]
     async fn descriptor_lookup_semaphore_bounds_session_concurrency() {
         let state = SessionState::new();
-        let mut permits = Vec::with_capacity(MAX_SESSION_DESCRIPTOR_LOOKUPS);
-        for _ in 0..MAX_SESSION_DESCRIPTOR_LOOKUPS {
-            permits.push(state.acquire_descriptor_lookup_permit().await);
+        let (release_tx, release_rx) = watch::channel(false);
+        let started = Arc::new(AtomicUsize::new(0));
+        let all_started = Arc::new(Notify::new());
+
+        let devices_needed = MAX_SESSION_DESCRIPTOR_LOOKUPS / MAX_DESCRIPTOR_LOOKUPS_PER_DEVICE;
+        let mut handles = Vec::with_capacity(MAX_SESSION_DESCRIPTOR_LOOKUPS);
+        for d in 0..devices_needed {
+            let device = characteristic_id(&format!("dev_00_00_00_00_00_{d:02x}"), 0)
+                .service()
+                .device();
+            for _ in 0..MAX_DESCRIPTOR_LOOKUPS_PER_DEVICE {
+                let s = state.clone();
+                let dev = device.clone();
+                let mut rx = release_rx.clone();
+                let started = started.clone();
+                let all_started = all_started.clone();
+                handles.push(tokio::spawn(async move {
+                    s.lookup_descriptors(&dev, || async move {
+                        if started.fetch_add(1, Ordering::SeqCst) + 1
+                            == MAX_SESSION_DESCRIPTOR_LOOKUPS
+                        {
+                            all_started.notify_one();
+                        }
+                        let _ = rx.wait_for(|&released| released).await;
+                        Ok(())
+                    })
+                    .await
+                }));
+            }
         }
+
+        all_started.notified().await;
         assert_eq!(state.descriptor_lookup_semaphore.available_permits(), 0);
 
-        permits.pop();
-        assert_eq!(state.descriptor_lookup_semaphore.available_permits(), 1);
-        let _extra = state.acquire_descriptor_lookup_permit().await;
-        assert_eq!(state.descriptor_lookup_semaphore.available_permits(), 0);
+        let extra_device = characteristic_id("dev_00_00_00_00_00_ff", 0)
+            .service()
+            .device();
+        let extra = state.lookup_descriptors(&extra_device, || async { Ok(()) });
+        tokio::pin!(extra);
+        assert!(futures::poll!(&mut extra).is_pending());
+
+        release_tx.send(true).unwrap();
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        extra.await.unwrap();
+        assert_eq!(
+            state.descriptor_lookup_semaphore.available_permits(),
+            MAX_SESSION_DESCRIPTOR_LOOKUPS
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_descriptor_lookup_retains_permits_until_dbus_call_completes() {
+        let state = SessionState::new();
+        let device = characteristic_id("dev_11_22_33_44_55_66", 1)
+            .service()
+            .device();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            state.lookup_descriptors(&device, || async move {
+                started1.notify_one();
+                release1.notified().await;
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        assert_eq!(
+            state.descriptor_lookup_semaphore.available_permits(),
+            MAX_SESSION_DESCRIPTOR_LOOKUPS - 1,
+            "dropped descriptor lookup must retain its session permit while D-Bus owes a reply"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while state.descriptor_lookup_semaphore.available_permits()
+                != MAX_SESSION_DESCRIPTOR_LOOKUPS
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permit should be released once the underlying D-Bus call finishes");
+    }
+
+    #[tokio::test]
+    async fn dropped_gatt_op_retains_permits_and_caps_slow_device_without_starving_others() {
+        let state = SessionState::new();
+        let slow_device = characteristic_id("dev_33_33_33_33_33_33", 0)
+            .service()
+            .device();
+        let fast_device = characteristic_id("dev_44_44_44_44_44_44", 0)
+            .service()
+            .device();
+
+        let (release_tx, release_rx) = watch::channel(false);
+        for _ in 0..MAX_CONCURRENT_GATT_OPS_PER_DEVICE {
+            let mut rx = release_rx.clone();
+            let started = Arc::new(Notify::new());
+            let started_inner = started.clone();
+            let mut fut = Box::pin(state.run_gatt_op(&slow_device, || async move {
+                started_inner.notify_one();
+                let _ = rx.wait_for(|&released| released).await;
+                Ok(())
+            }));
+            tokio::select! {
+                _ = &mut fut => unreachable!("pending op should not finish before release"),
+                _ = started.notified() => {}
+            }
+            drop(fut);
+        }
+
+        assert_eq!(
+            state.session_gatt_semaphore.available_permits(),
+            MAX_SESSION_CONCURRENT_GATT_OPS - MAX_CONCURRENT_GATT_OPS_PER_DEVICE,
+            "dropped GATT ops must retain permits while D-Bus replies remain outstanding"
+        );
+
+        // A slow device at its per-device cap must wait before taking more session permits.
+        let blocked = state.run_gatt_op(&slow_device, || async { Ok(()) });
+        tokio::pin!(blocked);
+        assert!(futures::poll!(&mut blocked).is_pending());
+
+        // Another device must still execute immediately.
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            state.run_gatt_op(&fast_device, || async { Ok(()) }),
+        )
+        .await
+        .expect("fast device should not be starved by slow device's dropped GATT ops")
+        .unwrap();
+
+        release_tx.send(true).unwrap();
+        blocked.await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while state.session_gatt_semaphore.available_permits()
+                != MAX_SESSION_CONCURRENT_GATT_OPS
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all GATT permits should return once D-Bus replies complete");
     }
 
     #[tokio::test]
@@ -423,8 +649,8 @@ mod tests {
         assert!(futures::poll!(&mut retry).is_pending());
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
-            state.session_read_semaphore.available_permits(),
-            MAX_SESSION_CONCURRENT_READS - 1
+            state.session_gatt_semaphore.available_permits(),
+            MAX_SESSION_CONCURRENT_GATT_OPS - 1
         );
         release.notify_one();
         assert_eq!(retry.await.unwrap(), vec![99]);
@@ -445,7 +671,7 @@ mod tests {
         let started_count = Arc::new(AtomicUsize::new(0));
         let cap_reached = Arc::new(Notify::new());
 
-        let total_slow = MAX_CONCURRENT_READS_PER_DEVICE + 4;
+        let total_slow = MAX_CONCURRENT_GATT_OPS_PER_DEVICE + 4;
         let mut handles = Vec::with_capacity(total_slow);
         for i in 0..total_slow {
             let char_id = characteristic_id("dev_11_11_11_11_11_11", i as u16);
@@ -461,7 +687,7 @@ mod tests {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now, Ordering::SeqCst);
                     if started_count.fetch_add(1, Ordering::SeqCst) + 1
-                        == MAX_CONCURRENT_READS_PER_DEVICE
+                        == MAX_CONCURRENT_GATT_OPS_PER_DEVICE
                     {
                         cap_reached.notify_one();
                     }
@@ -477,7 +703,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(
             active.load(Ordering::SeqCst),
-            MAX_CONCURRENT_READS_PER_DEVICE
+            MAX_CONCURRENT_GATT_OPS_PER_DEVICE
         );
 
         // Another device must still be able to read immediately without blocking on the slow
@@ -500,7 +726,7 @@ mod tests {
         }
         assert_eq!(
             max_active.load(Ordering::SeqCst),
-            MAX_CONCURRENT_READS_PER_DEVICE
+            MAX_CONCURRENT_GATT_OPS_PER_DEVICE
         );
     }
 

@@ -46,7 +46,7 @@ struct ServiceInternal {
 }
 
 #[derive(Clone, Debug, Default)]
-struct DiscoveredServices {
+pub(super) struct DiscoveredServices {
     services: HashMap<Uuid, ServiceInternal>,
     /// Maps each discovered BlueZ `CharacteristicId` to `(characteristic_uuid, service_uuid)` for
     /// O(1) notification labelling.
@@ -125,12 +125,13 @@ fn get_characteristic<'a>(
 
 impl Peripheral {
     pub(crate) fn new(session: BluetoothSession, state: SessionState, device: DeviceInfo) -> Self {
+        let services = state.discovered_services(&device.id);
         Peripheral {
             session,
             state,
             device: device.id,
             mac_address: device.mac_address.into(),
-            services: Arc::new(RwLock::new(DiscoveredServices::default())),
+            services,
         }
     }
 
@@ -614,5 +615,152 @@ mod tests {
             value_notification(value_event(&known), &device_id, &services),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_connect_and_disconnect_invalidate_cache_across_sibling_handles() {
+        use super::{CharacteristicInternal, ServiceInternal, SessionState, get_characteristic};
+        use bluez_async::{CharacteristicFlags, CharacteristicInfo, ServiceId, ServiceInfo};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let service_id: ServiceId = serde_json::from_value(serde_json::json!({
+            "object_path": "/org/bluez/hci0/dev_11_22_33_44_55_66/service0022"
+        }))
+        .unwrap();
+        let device_id = known.service().device();
+        let uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+
+        let populate = |services: &RwLock<DiscoveredServices>| {
+            let mut map = HashMap::new();
+            map.insert(
+                service_uuid,
+                ServiceInternal {
+                    info: ServiceInfo {
+                        id: service_id.clone(),
+                        uuid: service_uuid,
+                        primary: true,
+                    },
+                    characteristics: HashMap::from([(
+                        uuid,
+                        CharacteristicInternal::new(
+                            CharacteristicInfo {
+                                id: known.clone(),
+                                uuid,
+                                flags: CharacteristicFlags::READ,
+                                mtu: Some(23),
+                            },
+                            HashMap::new(),
+                        ),
+                    )]),
+                },
+            );
+            *services.write().unwrap() = DiscoveredServices::from_services(map);
+        };
+
+        let state = SessionState::new();
+        let handle_a_services = state.discovered_services(&device_id);
+        let handle_b_services = state.discovered_services(&device_id);
+        assert!(Arc::ptr_eq(&handle_a_services, &handle_b_services));
+        populate(&handle_a_services);
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let sa = state.clone();
+        let da = device_id.clone();
+        let a_services = handle_a_services.clone();
+        let st = started.clone();
+        let rel = release.clone();
+        let initiator = tokio::spawn(async move {
+            sa.connect_coordinated(
+                &da,
+                || async { Ok(false) },
+                || {
+                    a_services.write().unwrap().clear();
+                    Ok(())
+                },
+                || async move {
+                    st.notify_one();
+                    rel.notified().await;
+                    Ok(())
+                },
+                || async {},
+            )
+            .await
+        });
+        started.notified().await;
+
+        let sb = state.clone();
+        let db = device_id.clone();
+        let b_services = handle_b_services.clone();
+        let waiter = tokio::spawn(async move {
+            sb.connect_coordinated(
+                &db,
+                || async { Ok(false) },
+                || {
+                    b_services.write().unwrap().clear();
+                    Ok(())
+                },
+                || {
+                    // Waiter must observe cleared services even before start_connect() completes.
+                    assert!(
+                        get_characteristic(
+                            &b_services.read().unwrap().services,
+                            &service_uuid,
+                            &uuid
+                        )
+                        .is_err()
+                    );
+                    async { Ok(()) }
+                },
+                || async {},
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+        initiator.await.unwrap().unwrap();
+        waiter.await.unwrap().unwrap();
+
+        assert!(
+            get_characteristic(
+                &handle_b_services.read().unwrap().services,
+                &service_uuid,
+                &uuid
+            )
+            .is_err(),
+            "waiter handle must not retain pre-reconnect CharacteristicId after fresh connect"
+        );
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &handle_b_services),
+            None
+        );
+
+        // Repopulate and verify disconnect() on one handle clears sibling handles immediately.
+        populate(&handle_a_services);
+        assert!(value_notification(value_event(&known), &device_id, &handle_b_services).is_some());
+        handle_a_services.write().unwrap().clear();
+        assert!(
+            get_characteristic(
+                &handle_b_services.read().unwrap().services,
+                &service_uuid,
+                &uuid
+            )
+            .is_err()
+        );
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &handle_b_services),
+            None
+        );
+
+        // Dropping all handles releases the Weak entry so a later lookup starts fresh.
+        drop(handle_a_services);
+        drop(handle_b_services);
+        let fresh_services = state.discovered_services(&device_id);
+        assert!(fresh_services.read().unwrap().services.is_empty());
     }
 }

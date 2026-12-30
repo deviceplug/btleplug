@@ -1,8 +1,9 @@
+use super::peripheral::DiscoveredServices;
 use crate::{Error, Result};
 use bluez_async::{CharacteristicId, DescriptorId, DeviceId};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Maximum number of concurrent `get_descriptors()` D-Bus calls across the entire `Manager`
@@ -57,18 +58,6 @@ where
         let mut guard = self.state.lock().unwrap();
         guard.waiters = guard.waiters.saturating_sub(1);
         guard.initiated_connect = false;
-    }
-
-    fn cancel_before_connect(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        let mut guard = self.state.lock().unwrap();
-        guard.waiters = guard.waiters.saturating_sub(1);
-        if guard.waiters == 0 {
-            guard.initiated_connect = false;
-        }
     }
 
     fn finish_failed(&mut self) -> Option<watch::Receiver<bool>> {
@@ -142,6 +131,7 @@ pub(crate) struct SessionState {
     device_read_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
     read_locks: Arc<Mutex<ReadLocks>>,
     connect_states: Arc<Mutex<HashMap<DeviceId, Weak<Mutex<DeviceConnectState>>>>>,
+    discovered_services: Arc<Mutex<HashMap<DeviceId, Weak<RwLock<DiscoveredServices>>>>>,
 }
 
 impl SessionState {
@@ -152,7 +142,22 @@ impl SessionState {
             device_read_semaphores: Arc::new(Mutex::new(HashMap::new())),
             read_locks: Arc::new(Mutex::new(HashMap::new())),
             connect_states: Arc::new(Mutex::new(HashMap::new())),
+            discovered_services: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Returns the shared GATT discovery cache for `device`, ensuring that `disconnect()`,
+    /// fresh `connect()`, and `discover_services()` invalidate or refresh object paths across all
+    /// `Peripheral` handles and notification streams for that device within the same `Manager`.
+    pub(super) fn discovered_services(&self, device: &DeviceId) -> Arc<RwLock<DiscoveredServices>> {
+        let mut services_map = self.discovered_services.lock().unwrap();
+        if let Some(existing) = services_map.get(device).and_then(Weak::upgrade) {
+            return existing;
+        }
+        services_map.retain(|_, weak| weak.strong_count() > 0);
+        let services = Arc::new(RwLock::new(DiscoveredServices::default()));
+        services_map.insert(device.clone(), Arc::downgrade(&services));
+        services
     }
 
     pub(crate) async fn acquire_descriptor_lookup_permit(&self) -> OwnedSemaphorePermit {
@@ -207,14 +212,14 @@ impl SessionState {
     {
         let state = self.device_connect_state(device);
 
-        let is_fresh_connect = loop {
+        loop {
             let pending_withdrawal = {
                 let mut guard = state.lock().unwrap();
                 if let Some((_, rx)) = &guard.pending_withdrawal {
                     Some(rx.clone())
                 } else if guard.waiters > 0 {
                     guard.waiters += 1;
-                    break false;
+                    break;
                 } else {
                     None
                 }
@@ -233,26 +238,21 @@ impl SessionState {
             }
             if guard.waiters > 0 {
                 guard.waiters += 1;
-                break false;
+                break;
+            }
+            if !already_connected {
+                on_fresh_connect()?;
+                guard.initiated_connect = true;
             }
             guard.waiters = 1;
-            if !already_connected {
-                guard.initiated_connect = true;
-                break true;
-            }
-            break false;
-        };
+            break;
+        }
 
         let mut connect_guard = ConnectGuard {
             state,
             start_disconnect: Some(start_disconnect),
             active: true,
         };
-
-        if is_fresh_connect && let Err(err) = on_fresh_connect() {
-            connect_guard.cancel_before_connect();
-            return Err(err);
-        }
 
         match start_connect().await {
             Ok(()) => {
@@ -765,5 +765,68 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(fresh_cleared.load(Ordering::SeqCst), 0);
         assert_eq!(disconnect_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn fresh_connect_hook_completes_before_concurrent_waiter_starts_connect() {
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_06", 1)
+            .service()
+            .device();
+
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let s1 = state.clone();
+        let d1 = device_id.clone();
+        let cleared1 = cleared.clone();
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let initiator = tokio::spawn(async move {
+            s1.connect_coordinated(
+                &d1,
+                || async { Ok(false) },
+                || {
+                    cleared1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async move {
+                    started1.notify_one();
+                    release1.notified().await;
+                    Ok(())
+                },
+                || async {},
+            )
+            .await
+        });
+
+        started.notified().await;
+
+        let waiter_saw_cleared = Arc::new(AtomicUsize::new(0));
+        let cleared_check = cleared.clone();
+        let saw_check = waiter_saw_cleared.clone();
+        let waiter = state.connect_coordinated(
+            &device_id,
+            || async { Ok(false) },
+            || Ok(()),
+            || {
+                saw_check.store(cleared_check.load(Ordering::SeqCst), Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async {},
+        );
+
+        let (init_res, waiter_res) = tokio::join!(
+            async {
+                release.notify_one();
+                initiator.await.unwrap()
+            },
+            waiter
+        );
+        init_res.unwrap();
+        waiter_res.unwrap();
+        assert_eq!(cleared.load(Ordering::SeqCst), 1);
+        assert_eq!(waiter_saw_cleared.load(Ordering::SeqCst), 1);
     }
 }

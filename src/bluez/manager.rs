@@ -14,10 +14,9 @@ pub struct Manager {
 impl Manager {
     pub async fn new() -> Result<Self> {
         let (_, session) = BluetoothSession::new().await?;
-        Ok(Self {
-            session,
-            state: SessionState::new(),
-        })
+        let events = session.event_stream().await?;
+        let state = SessionState::spawn_link_loss_watcher(events);
+        Ok(Self { session, state })
     }
 }
 

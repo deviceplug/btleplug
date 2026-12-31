@@ -1,10 +1,14 @@
 use super::peripheral::DiscoveredServices;
 use crate::{Error, Result};
-use bluez_async::{CharacteristicId, DescriptorId, DeviceId};
+use bluez_async::{
+    AdapterEvent, AdapterId, BluetoothEvent, CharacteristicId, DescriptorId, DeviceEvent, DeviceId,
+};
+use futures::stream::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::AbortHandle;
 
 /// Maximum number of concurrent `get_descriptors()` D-Bus calls across the entire `Manager`
 /// session, keeping pending replies well below `dbus-daemon`'s default limit of 128 even when
@@ -31,6 +35,7 @@ type ReadLocks = HashMap<ReadKey, Weak<tokio::sync::Mutex<()>>>;
 struct DeviceConnectState {
     waiters: usize,
     initiated_connect: bool,
+    connect_generation: u64,
     next_withdrawal_id: u64,
     pending_withdrawal: Option<(u64, watch::Receiver<bool>)>,
 }
@@ -123,6 +128,46 @@ where
     }
 }
 
+#[derive(Debug)]
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+type DiscoveredServicesMap = Mutex<HashMap<DeviceId, Weak<RwLock<DiscoveredServices>>>>;
+
+fn invalidate_device_services(services_map: &DiscoveredServicesMap, device: &DeviceId) {
+    let services = {
+        let map = services_map.lock().unwrap();
+        map.get(device).and_then(Weak::upgrade)
+    };
+    if let Some(services) = services {
+        match services.write() {
+            Ok(mut guard) => guard.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+    }
+}
+
+fn invalidate_adapter_services(services_map: &DiscoveredServicesMap, adapter: &AdapterId) {
+    let matching: Vec<Arc<RwLock<DiscoveredServices>>> = {
+        let map = services_map.lock().unwrap();
+        map.iter()
+            .filter(|(device_id, _)| device_id.adapter() == *adapter)
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect()
+    };
+    for services in matching {
+        match services.write() {
+            Ok(mut guard) => guard.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+    }
+}
+
 /// Shared per-`Manager` BlueZ session coordination state.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
@@ -131,7 +176,8 @@ pub(crate) struct SessionState {
     device_read_semaphores: Arc<Mutex<HashMap<DeviceId, Weak<Semaphore>>>>,
     read_locks: Arc<Mutex<ReadLocks>>,
     connect_states: Arc<Mutex<HashMap<DeviceId, Weak<Mutex<DeviceConnectState>>>>>,
-    discovered_services: Arc<Mutex<HashMap<DeviceId, Weak<RwLock<DiscoveredServices>>>>>,
+    discovered_services: Arc<DiscoveredServicesMap>,
+    link_loss_watcher: Option<Arc<AbortOnDrop>>,
 }
 
 impl SessionState {
@@ -143,7 +189,52 @@ impl SessionState {
             read_locks: Arc::new(Mutex::new(HashMap::new())),
             connect_states: Arc::new(Mutex::new(HashMap::new())),
             discovered_services: Arc::new(Mutex::new(HashMap::new())),
+            link_loss_watcher: None,
         }
+    }
+
+    /// Creates a `SessionState` backed by an eager background task that invalidates shared
+    /// discovery caches on BlueZ link loss (`DeviceEvent::Connected { connected: false }`) and
+    /// adapter power-off (`AdapterEvent::Powered { powered: false }`), even when the application
+    /// is not polling `Adapter::events()`.
+    ///
+    /// The background task holds only a `Weak` reference to the discovery map and is aborted once
+    /// the last `SessionState` clone (`Manager`, `Adapter`, `Peripheral`, or notification stream)
+    /// is dropped.
+    pub(crate) fn spawn_link_loss_watcher<S>(events: S) -> Self
+    where
+        S: Stream<Item = BluetoothEvent> + Send + 'static,
+    {
+        let mut state = Self::new();
+        let weak_services = Arc::downgrade(&state.discovered_services);
+        let handle = tokio::spawn(async move {
+            let mut events = std::pin::pin!(events);
+            while let Some(event) = events.next().await {
+                match event {
+                    BluetoothEvent::Device {
+                        id,
+                        event: DeviceEvent::Connected { connected: false },
+                    } => {
+                        let Some(services_map) = weak_services.upgrade() else {
+                            break;
+                        };
+                        invalidate_device_services(&services_map, &id);
+                    }
+                    BluetoothEvent::Adapter {
+                        id,
+                        event: AdapterEvent::Powered { powered: false },
+                    } => {
+                        let Some(services_map) = weak_services.upgrade() else {
+                            break;
+                        };
+                        invalidate_adapter_services(&services_map, &id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        state.link_loss_watcher = Some(Arc::new(AbortOnDrop(handle.abort_handle())));
+        state
     }
 
     /// Returns the shared GATT discovery cache for `device`, ensuring that `disconnect()`,
@@ -213,15 +304,15 @@ impl SessionState {
         let state = self.device_connect_state(device);
 
         loop {
-            let pending_withdrawal = {
+            let (pending_withdrawal, connect_generation) = {
                 let mut guard = state.lock().unwrap();
                 if let Some((_, rx)) = &guard.pending_withdrawal {
-                    Some(rx.clone())
+                    (Some(rx.clone()), guard.connect_generation)
                 } else if guard.waiters > 0 {
                     guard.waiters += 1;
                     break;
                 } else {
-                    None
+                    (None, guard.connect_generation)
                 }
             };
 
@@ -240,10 +331,17 @@ impl SessionState {
                 guard.waiters += 1;
                 break;
             }
+            // Another connect attempt started (and may have completed and populated the discovery
+            // cache) while we were awaiting `is_connected()`. Re-check live connection state so a
+            // stale `false` cannot clear a peer's fresh discovery or arm withdrawal disconnect.
+            if guard.connect_generation != connect_generation {
+                continue;
+            }
             if !already_connected {
                 on_fresh_connect()?;
                 guard.initiated_connect = true;
             }
+            guard.connect_generation = guard.connect_generation.wrapping_add(1);
             guard.waiters = 1;
             break;
         }
@@ -769,18 +867,25 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_connect_hook_completes_before_concurrent_waiter_starts_connect() {
+        use std::sync::TryLockError;
+        use std::sync::atomic::AtomicBool;
+
         let state = SessionState::new();
         let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_06", 1)
             .service()
             .device();
+        let connect_state = state.device_connect_state(&device_id);
 
         let cleared = Arc::new(AtomicUsize::new(0));
+        let mutex_held_in_hook = Arc::new(AtomicBool::new(false));
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
 
         let s1 = state.clone();
         let d1 = device_id.clone();
         let cleared1 = cleared.clone();
+        let hook_state = connect_state.clone();
+        let hook_held = mutex_held_in_hook.clone();
         let started1 = started.clone();
         let release1 = release.clone();
         let initiator = tokio::spawn(async move {
@@ -788,6 +893,13 @@ mod tests {
                 &d1,
                 || async { Ok(false) },
                 || {
+                    // Record directly whether the device connect mutex is held during the hook
+                    // without blocking, so moving the hook outside the mutex fails cleanly instead
+                    // of hanging or passing vacuously.
+                    hook_held.store(
+                        matches!(hook_state.try_lock(), Err(TryLockError::WouldBlock)),
+                        Ordering::SeqCst,
+                    );
                     cleared1.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
@@ -826,7 +938,193 @@ mod tests {
         );
         init_res.unwrap();
         waiter_res.unwrap();
+        assert!(
+            mutex_held_in_hook.load(Ordering::SeqCst),
+            "on_fresh_connect() must run while holding the DeviceConnectState mutex"
+        );
         assert_eq!(cleared.load(Ordering::SeqCst), 1);
         assert_eq!(waiter_saw_cleared.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_connect_rechecks_is_connected_after_peer_attempt_completes() {
+        use std::sync::atomic::AtomicBool;
+
+        let state = SessionState::new();
+        let device_id = characteristic_id("dev_aa_bb_cc_dd_ee_07", 1)
+            .service()
+            .device();
+
+        let connected = Arc::new(AtomicBool::new(false));
+        let b_checked_once = Arc::new(Notify::new());
+        let b_resume_check = Arc::new(Notify::new());
+        let b_check_calls = Arc::new(AtomicUsize::new(0));
+        let b_fresh_clears = Arc::new(AtomicUsize::new(0));
+        let b_connect_started = Arc::new(Notify::new());
+        let b_disconnect_calls = Arc::new(AtomicUsize::new(0));
+
+        // Caller B starts first and observes `is_connected() == false`, then pauses before
+        // re-acquiring the DeviceConnectState lock.
+        let sb = state.clone();
+        let db = device_id.clone();
+        let conn_b = connected.clone();
+        let b_checked = b_checked_once.clone();
+        let b_resume = b_resume_check.clone();
+        let b_calls = b_check_calls.clone();
+        let b_clears = b_fresh_clears.clone();
+        let b_started = b_connect_started.clone();
+        let b_dc = b_disconnect_calls.clone();
+        let caller_b = tokio::spawn(async move {
+            let _ = sb
+                .connect_coordinated(
+                    &db,
+                    || {
+                        let conn_b = conn_b.clone();
+                        let b_checked = b_checked.clone();
+                        let b_resume = b_resume.clone();
+                        let call_idx = b_calls.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            let val = conn_b.load(Ordering::SeqCst);
+                            if call_idx == 0 {
+                                b_checked.notify_one();
+                                b_resume.notified().await;
+                            }
+                            Ok(val)
+                        }
+                    },
+                    || {
+                        b_clears.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || async move {
+                        b_started.notify_one();
+                        futures::future::pending::<Result<()>>().await
+                    },
+                    move || async move {
+                        b_dc.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+        });
+
+        b_checked_once.notified().await;
+
+        // While B is paused after reading `false`, Caller A connects and succeeds, setting the
+        // link live (`connected = true`) and returning (`waiters` drops back to 0).
+        let a_fresh_clears = Arc::new(AtomicUsize::new(0));
+        let a_clears = a_fresh_clears.clone();
+        let conn_a = connected.clone();
+        let conn_a_connect = connected.clone();
+        state
+            .connect_coordinated(
+                &device_id,
+                || {
+                    let conn_a = conn_a.clone();
+                    async move { Ok(conn_a.load(Ordering::SeqCst)) }
+                },
+                || {
+                    a_clears.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async move {
+                    conn_a_connect.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(a_fresh_clears.load(Ordering::SeqCst), 1);
+
+        // Resume Caller B: its stale `false` must be discarded because `connect_generation`
+        // advanced while it was awaiting `is_connected()`, so it re-checks, sees `true`, does NOT
+        // clear A's fresh cache, and cancelling B does NOT disconnect A's live link.
+        b_resume_check.notify_one();
+        b_connect_started.notified().await;
+        caller_b.abort();
+        let _ = caller_b.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(b_check_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(b_fresh_clears.load(Ordering::SeqCst), 0);
+        assert_eq!(b_disconnect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn link_loss_watcher_invalidates_shared_cache_without_polling_adapter_events() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let state = SessionState::spawn_link_loss_watcher(rx);
+
+        let dev_a = characteristic_id("dev_11_22_33_44_55_66", 1)
+            .service()
+            .device();
+        let dev_b = characteristic_id("dev_aa_bb_cc_dd_ee_ff", 1)
+            .service()
+            .device();
+        let dev_other_adapter: DeviceId = serde_json::from_value(serde_json::json!({
+            "object_path": "/org/bluez/hci1/dev_99_88_77_66_55_44"
+        }))
+        .unwrap();
+
+        let services_a = state.discovered_services(&dev_a);
+        let services_b = state.discovered_services(&dev_b);
+        let services_other = state.discovered_services(&dev_other_adapter);
+
+        assert_eq!(services_a.read().unwrap().generation(), 0);
+        assert_eq!(services_b.read().unwrap().generation(), 0);
+        assert_eq!(services_other.read().unwrap().generation(), 0);
+
+        // Connected { connected: true } must not invalidate.
+        tx.unbounded_send(BluetoothEvent::Device {
+            id: dev_a.clone(),
+            event: DeviceEvent::Connected { connected: true },
+        })
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(services_a.read().unwrap().generation(), 0);
+
+        // Link loss on dev_a must invalidate dev_a only, advancing its generation automatically.
+        tx.unbounded_send(BluetoothEvent::Device {
+            id: dev_a.clone(),
+            event: DeviceEvent::Connected { connected: false },
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while services_a.read().unwrap().generation() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher should invalidate dev_a on link loss");
+        assert_eq!(services_a.read().unwrap().generation(), 1);
+        assert_eq!(services_b.read().unwrap().generation(), 0);
+        assert_eq!(services_other.read().unwrap().generation(), 0);
+
+        // Adapter power-off on hci0 invalidates dev_a and dev_b, leaving hci1 untouched.
+        tx.unbounded_send(BluetoothEvent::Adapter {
+            id: dev_a.adapter(),
+            event: AdapterEvent::Powered { powered: false },
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while services_b.read().unwrap().generation() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher should invalidate hci0 devices on adapter power-off");
+        assert_eq!(services_a.read().unwrap().generation(), 2);
+        assert_eq!(services_b.read().unwrap().generation(), 1);
+        assert_eq!(services_other.read().unwrap().generation(), 0);
+
+        // Dropping the last SessionState aborts the watcher task and closes the event stream.
+        drop(state);
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while !tx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping SessionState should abort the link-loss watcher task");
     }
 }

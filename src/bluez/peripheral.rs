@@ -47,6 +47,7 @@ struct ServiceInternal {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct DiscoveredServices {
+    generation: u64,
     services: HashMap<Uuid, ServiceInternal>,
     /// Maps each discovered BlueZ `CharacteristicId` to `(characteristic_uuid, service_uuid)` for
     /// O(1) notification labelling.
@@ -54,7 +55,28 @@ pub(super) struct DiscoveredServices {
 }
 
 impl DiscoveredServices {
-    fn from_services(services: HashMap<Uuid, ServiceInternal>) -> Self {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.services.clear();
+        self.characteristic_uuids.clear();
+    }
+
+    /// Publishes a newly enumerated GATT snapshot only if no invalidation occurred since
+    /// `expected_generation` was captured. Returns `false` when the snapshot is stale so an
+    /// in-flight `discover_services()` cannot restore pre-disconnect paths or overwrite a newer
+    /// post-reconnect discovery.
+    fn publish_if_current(
+        &mut self,
+        expected_generation: u64,
+        services: HashMap<Uuid, ServiceInternal>,
+    ) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
         let mut characteristic_uuids = HashMap::new();
         for service in services.values() {
             for characteristic in service.characteristics.values() {
@@ -64,15 +86,9 @@ impl DiscoveredServices {
                 );
             }
         }
-        Self {
-            services,
-            characteristic_uuids,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.services.clear();
-        self.characteristic_uuids.clear();
+        self.services = services;
+        self.characteristic_uuids = characteristic_uuids;
+        true
     }
 }
 
@@ -256,6 +272,11 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn discover_services(&self) -> Result<()> {
+        let start_generation = self
+            .services
+            .read()
+            .map_err(Into::<Error>::into)?
+            .generation();
         let mut services_internal = HashMap::new();
         let services = self.session.get_services(&self.device).await?;
         for service in services {
@@ -311,8 +332,14 @@ impl api::Peripheral for Peripheral {
                 }
             }
         }
-        *(self.services.write().map_err(Into::<Error>::into)?) =
-            DiscoveredServices::from_services(services_internal);
+        let published = self
+            .services
+            .write()
+            .map_err(Into::<Error>::into)?
+            .publish_if_current(start_generation, services_internal);
+        if !published {
+            return Err(Error::NotConnected);
+        }
         Ok(())
     }
 
@@ -363,7 +390,11 @@ impl api::Peripheral for Peripheral {
         let device_id = self.device.clone();
         let events = self.session.device_event_stream(&device_id).await?;
         let services = self.services.clone();
+        // Keep the session's link-loss watcher alive for as long as this notification stream is
+        // alive, even if the owning Manager/Adapter/Peripheral handles have been dropped.
+        let state = self.state.clone();
         Ok(Box::pin(events.filter_map(move |event| {
+            let _keep_watcher_alive = &state;
             ready(value_notification(event, &device_id, &services))
         })))
     }
@@ -571,6 +602,7 @@ mod tests {
         let uuid = Uuid::from_u128(0x2a37);
         let service_uuid = Uuid::from_u128(0x180d);
         let services = RwLock::new(DiscoveredServices {
+            generation: 0,
             services: HashMap::new(),
             characteristic_uuids: HashMap::from([
                 (known.clone(), (uuid, service_uuid)),
@@ -603,12 +635,14 @@ mod tests {
         let uuid = Uuid::from_u128(0x2a37);
         let service_uuid = Uuid::from_u128(0x180d);
         let services = RwLock::new(DiscoveredServices {
+            generation: 0,
             services: HashMap::new(),
             characteristic_uuids: HashMap::from([(known.clone(), (uuid, service_uuid))]),
         });
 
         assert!(value_notification(value_event(&known), &device_id, &services).is_some());
         services.write().unwrap().clear();
+        assert_eq!(services.read().unwrap().generation(), 1);
         assert!(services.read().unwrap().services.is_empty());
         assert!(services.read().unwrap().characteristic_uuids.is_empty());
         assert_eq!(
@@ -617,47 +651,135 @@ mod tests {
         );
     }
 
+    fn build_services_map(
+        char_id: &CharacteristicId,
+        service_uuid: Uuid,
+        char_uuid: Uuid,
+    ) -> HashMap<Uuid, super::ServiceInternal> {
+        use super::{CharacteristicInternal, ServiceInternal};
+        use bluez_async::{CharacteristicFlags, CharacteristicInfo, ServiceInfo};
+
+        let mut map = HashMap::new();
+        map.insert(
+            service_uuid,
+            ServiceInternal {
+                info: ServiceInfo {
+                    id: char_id.service(),
+                    uuid: service_uuid,
+                    primary: true,
+                },
+                characteristics: HashMap::from([(
+                    char_uuid,
+                    CharacteristicInternal::new(
+                        CharacteristicInfo {
+                            id: char_id.clone(),
+                            uuid: char_uuid,
+                            flags: CharacteristicFlags::READ,
+                            mtu: Some(23),
+                        },
+                        HashMap::new(),
+                    ),
+                )]),
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn in_flight_discover_services_cannot_publish_after_invalidation() {
+        use super::get_characteristic;
+
+        let old_char = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let new_char = characteristic_id("dev_11_22_33_44_55_66", "char0099");
+        let device_id = old_char.service().device();
+        let char_uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+
+        let services = RwLock::new(DiscoveredServices::default());
+
+        // Start discovery before invalidation (even while the cache is initially empty).
+        let stale_gen = services.read().unwrap().generation();
+        let stale_snapshot = build_services_map(&old_char, service_uuid, char_uuid);
+
+        // Concurrent disconnect / fresh connect invalidates the cache and bumps generation.
+        services.write().unwrap().clear();
+
+        // Stale pre-invalidation snapshot must be rejected and must not resurrect old paths.
+        assert!(
+            !services
+                .write()
+                .unwrap()
+                .publish_if_current(stale_gen, stale_snapshot.clone())
+        );
+        assert!(
+            get_characteristic(
+                &services.read().unwrap().services,
+                &service_uuid,
+                &char_uuid
+            )
+            .is_err()
+        );
+        assert_eq!(
+            value_notification(value_event(&old_char), &device_id, &services),
+            None
+        );
+
+        // Two concurrent discoveries on the SAME post-reconnect generation both publish cleanly.
+        let fresh_gen = services.read().unwrap().generation();
+        assert!(services.write().unwrap().publish_if_current(
+            fresh_gen,
+            build_services_map(&new_char, service_uuid, char_uuid)
+        ));
+        assert!(services.write().unwrap().publish_if_current(
+            fresh_gen,
+            build_services_map(&new_char, service_uuid, char_uuid)
+        ));
+
+        // A late stale commit must not overwrite the newer post-reconnect discovery either.
+        assert!(
+            !services
+                .write()
+                .unwrap()
+                .publish_if_current(stale_gen, stale_snapshot)
+        );
+        assert_eq!(
+            get_characteristic(
+                &services.read().unwrap().services,
+                &service_uuid,
+                &char_uuid
+            )
+            .unwrap()
+            .info
+            .id,
+            new_char
+        );
+        assert!(value_notification(value_event(&new_char), &device_id, &services).is_some());
+        assert_eq!(
+            value_notification(value_event(&old_char), &device_id, &services),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn fresh_connect_and_disconnect_invalidate_cache_across_sibling_handles() {
-        use super::{CharacteristicInternal, ServiceInternal, SessionState, get_characteristic};
-        use bluez_async::{CharacteristicFlags, CharacteristicInfo, ServiceId, ServiceInfo};
+        use super::{SessionState, get_characteristic};
         use std::sync::Arc;
         use tokio::sync::Notify;
 
         let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
-        let service_id: ServiceId = serde_json::from_value(serde_json::json!({
-            "object_path": "/org/bluez/hci0/dev_11_22_33_44_55_66/service0022"
-        }))
-        .unwrap();
         let device_id = known.service().device();
         let uuid = Uuid::from_u128(0x2a37);
         let service_uuid = Uuid::from_u128(0x180d);
 
         let populate = |services: &RwLock<DiscoveredServices>| {
-            let mut map = HashMap::new();
-            map.insert(
-                service_uuid,
-                ServiceInternal {
-                    info: ServiceInfo {
-                        id: service_id.clone(),
-                        uuid: service_uuid,
-                        primary: true,
-                    },
-                    characteristics: HashMap::from([(
-                        uuid,
-                        CharacteristicInternal::new(
-                            CharacteristicInfo {
-                                id: known.clone(),
-                                uuid,
-                                flags: CharacteristicFlags::READ,
-                                mtu: Some(23),
-                            },
-                            HashMap::new(),
-                        ),
-                    )]),
-                },
+            let generation = services.read().unwrap().generation();
+            let map = build_services_map(&known, service_uuid, uuid);
+            assert!(
+                services
+                    .write()
+                    .unwrap()
+                    .publish_if_current(generation, map)
             );
-            *services.write().unwrap() = DiscoveredServices::from_services(map);
         };
 
         let state = SessionState::new();
@@ -762,5 +884,350 @@ mod tests {
         drop(handle_b_services);
         let fresh_services = state.discovered_services(&device_id);
         assert!(fresh_services.read().unwrap().services.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stateful_op_sequence_closes_stale_discovery_link_loss_and_concurrent_connect_races() {
+        use super::{SessionState, get_characteristic};
+        use bluez_async::DeviceEvent;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        #[derive(Debug)]
+        enum Op {
+            /// Explicit `connect()` from one handle; starts a new BlueZ GATT object-path epoch
+            /// whenever the simulated link was disconnected.
+            Connect { handle: usize },
+            /// Two handles concurrently call `connect()` while disconnected and both observe
+            /// `is_connected() == false`; `winner` finishes connecting and discovers the new
+            /// epoch's path before `laggard` resumes `connect_coordinated()`.
+            ConcurrentConnectRace { winner: usize, laggard: usize },
+            /// Begins `discover_services()` on `handle`, snapshotting the current cache generation
+            /// and live BlueZ object path without publishing yet.
+            DiscoverStart { handle: usize, slot: usize },
+            /// Attempts to publish a previously snapshotted discovery `slot`.
+            DiscoverCommit { slot: usize, expect_published: bool },
+            /// Explicit `disconnect()` on `handle`.
+            Disconnect { handle: usize },
+            /// Autonomous BlueZ link loss (`DeviceEvent::Connected { connected: false }`) delivered
+            /// with no `Adapter::events()` polling.
+            LinkLoss,
+            /// Autonomous BlueZ reconnect (e.g. external/auto-reconnect without btleplug
+            /// `connect()`/`disconnect()`), assigning a fresh GATT path epoch.
+            AutonomousReconnect,
+        }
+
+        let char_uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+        let device_str = "dev_11_22_33_44_55_66";
+        let device_id = characteristic_id(device_str, "char0001").service().device();
+
+        let (events_tx, events_rx) = futures::channel::mpsc::unbounded();
+        let state = SessionState::spawn_link_loss_watcher(events_rx);
+
+        // Two persistent sibling handles (e.g. main handle + notification stream handle).
+        let handles = [
+            state.discovered_services(&device_id),
+            state.discovered_services(&device_id),
+        ];
+
+        // Shadow reference model of the live BlueZ link and expected cached path.
+        let link_connected = Arc::new(AtomicBool::new(false));
+        let mut bluez_epoch: u16 = 0;
+        let mut live_char_id: Option<CharacteristicId> = None;
+        let mut expected_cached_char: Option<CharacteristicId> = None;
+        let mut all_seen_chars: Vec<CharacteristicId> = Vec::new();
+        let mut inflight: HashMap<usize, (u64, CharacteristicId)> = HashMap::new();
+
+        let next_epoch_char = |epoch: &mut u16, seen: &mut Vec<CharacteristicId>| {
+            *epoch += 1;
+            let cid = characteristic_id(device_str, &format!("char{:04x}", *epoch));
+            seen.push(cid.clone());
+            cid
+        };
+
+        let program = [
+            // Race 1: In-flight discover_services() vs explicit disconnect + reconnect + fresh discovery.
+            Op::Connect { handle: 0 },
+            Op::DiscoverStart { handle: 0, slot: 0 },
+            Op::Disconnect { handle: 1 },
+            Op::Connect { handle: 1 },
+            Op::DiscoverStart { handle: 1, slot: 1 },
+            Op::DiscoverCommit {
+                slot: 1,
+                expect_published: true,
+            },
+            // Late commit of pre-disconnect slot 0 must fail and must NOT clobber slot 1's path.
+            Op::DiscoverCommit {
+                slot: 0,
+                expect_published: false,
+            },
+            // Race 2: In-flight discovery + cached path vs autonomous BlueZ link loss & reconnect
+            // without polling Adapter::events().
+            Op::DiscoverStart { handle: 0, slot: 2 },
+            Op::LinkLoss,
+            Op::AutonomousReconnect,
+            // Late commit of pre-link-loss slot 2 must fail; newly retrieved handle sees empty cache.
+            Op::DiscoverCommit {
+                slot: 2,
+                expect_published: false,
+            },
+            // Fresh discovery on the autonomously reconnected epoch succeeds.
+            Op::DiscoverStart { handle: 1, slot: 3 },
+            Op::DiscoverCommit {
+                slot: 3,
+                expect_published: true,
+            },
+            // Race 3: Concurrent connect() A & B both see disconnected -> A connects & discovers ->
+            // B resumes and must NOT clear A's newly discovered cache or arm withdrawal disconnect.
+            Op::LinkLoss,
+            Op::ConcurrentConnectRace {
+                winner: 0,
+                laggard: 1,
+            },
+        ];
+
+        for (step, op) in program.into_iter().enumerate() {
+            match op {
+                Op::Connect { handle } => {
+                    let was_connected = link_connected.load(Ordering::SeqCst);
+                    let conn_flag = link_connected.clone();
+                    let h_services = handles[handle].clone();
+                    state
+                        .connect_coordinated(
+                            &device_id,
+                            || {
+                                let conn_flag = conn_flag.clone();
+                                async move { Ok(conn_flag.load(Ordering::SeqCst)) }
+                            },
+                            || {
+                                h_services.write().unwrap().clear();
+                                Ok(())
+                            },
+                            || {
+                                let conn_flag = conn_flag.clone();
+                                async move {
+                                    conn_flag.store(true, Ordering::SeqCst);
+                                    Ok(())
+                                }
+                            },
+                            || async {},
+                        )
+                        .await
+                        .unwrap();
+                    if !was_connected {
+                        live_char_id = Some(next_epoch_char(&mut bluez_epoch, &mut all_seen_chars));
+                        expected_cached_char = None;
+                    }
+                }
+                Op::ConcurrentConnectRace { winner, laggard } => {
+                    assert!(!link_connected.load(Ordering::SeqCst));
+                    let laggard_checked = Arc::new(Notify::new());
+                    let laggard_resume = Arc::new(Notify::new());
+                    let laggard_calls = Arc::new(AtomicUsize::new(0));
+                    let laggard_clears = Arc::new(AtomicUsize::new(0));
+                    let laggard_dc = Arc::new(AtomicUsize::new(0));
+
+                    let sl = state.clone();
+                    let dl = device_id.clone();
+                    let conn_l = link_connected.clone();
+                    let l_services = handles[laggard].clone();
+                    let checked = laggard_checked.clone();
+                    let resume = laggard_resume.clone();
+                    let calls = laggard_calls.clone();
+                    let clears = laggard_clears.clone();
+                    let dc = laggard_dc.clone();
+                    let laggard_task = tokio::spawn(async move {
+                        sl.connect_coordinated(
+                            &dl,
+                            || {
+                                let conn_l = conn_l.clone();
+                                let checked = checked.clone();
+                                let resume = resume.clone();
+                                let idx = calls.fetch_add(1, Ordering::SeqCst);
+                                async move {
+                                    let val = conn_l.load(Ordering::SeqCst);
+                                    if idx == 0 {
+                                        checked.notify_one();
+                                        resume.notified().await;
+                                    }
+                                    Ok(val)
+                                }
+                            },
+                            || {
+                                clears.fetch_add(1, Ordering::SeqCst);
+                                l_services.write().unwrap().clear();
+                                Ok(())
+                            },
+                            || async { Ok(()) },
+                            move || async move {
+                                dc.fetch_add(1, Ordering::SeqCst);
+                            },
+                        )
+                        .await
+                    });
+
+                    laggard_checked.notified().await;
+
+                    // Winner completes connect() and discovers the fresh epoch's path.
+                    let conn_w = link_connected.clone();
+                    let w_services = handles[winner].clone();
+                    state
+                        .connect_coordinated(
+                            &device_id,
+                            || {
+                                let conn_w = conn_w.clone();
+                                async move { Ok(conn_w.load(Ordering::SeqCst)) }
+                            },
+                            || {
+                                w_services.write().unwrap().clear();
+                                Ok(())
+                            },
+                            || {
+                                let conn_w = conn_w.clone();
+                                async move {
+                                    conn_w.store(true, Ordering::SeqCst);
+                                    Ok(())
+                                }
+                            },
+                            || async {},
+                        )
+                        .await
+                        .unwrap();
+                    let fresh_cid = next_epoch_char(&mut bluez_epoch, &mut all_seen_chars);
+                    live_char_id = Some(fresh_cid.clone());
+                    let w_gen = handles[winner].read().unwrap().generation();
+                    assert!(handles[winner].write().unwrap().publish_if_current(
+                        w_gen,
+                        build_services_map(&fresh_cid, service_uuid, char_uuid),
+                    ));
+                    expected_cached_char = Some(fresh_cid);
+
+                    // Now let laggard resume and finish.
+                    laggard_resume.notify_one();
+                    laggard_task.await.unwrap().unwrap();
+                    assert_eq!(
+                        laggard_calls.load(Ordering::SeqCst),
+                        2,
+                        "step {step}: laggard must re-evaluate is_connected() after winner's attempt"
+                    );
+                    assert_eq!(
+                        laggard_clears.load(Ordering::SeqCst),
+                        0,
+                        "step {step}: laggard must not false-clear winner's fresh discovery"
+                    );
+                    assert_eq!(laggard_dc.load(Ordering::SeqCst), 0);
+                }
+                Op::DiscoverStart { handle, slot } => {
+                    let start_gen = handles[handle].read().unwrap().generation();
+                    let snap_cid = live_char_id
+                        .clone()
+                        .expect("DiscoverStart requires a connected BlueZ epoch");
+                    inflight.insert(slot, (start_gen, snap_cid));
+                }
+                Op::DiscoverCommit {
+                    slot,
+                    expect_published,
+                } => {
+                    let (start_gen, snap_cid) = inflight.remove(&slot).unwrap();
+                    let published = handles[0].write().unwrap().publish_if_current(
+                        start_gen,
+                        build_services_map(&snap_cid, service_uuid, char_uuid),
+                    );
+                    assert_eq!(
+                        published, expect_published,
+                        "step {step}: unexpected publish_if_current outcome for slot {slot}"
+                    );
+                    if published {
+                        expected_cached_char = Some(snap_cid);
+                    }
+                }
+                Op::Disconnect { handle } => {
+                    handles[handle].write().unwrap().clear();
+                    link_connected.store(false, Ordering::SeqCst);
+                    live_char_id = None;
+                    expected_cached_char = None;
+                }
+                Op::LinkLoss => {
+                    let gen_before = handles[0].read().unwrap().generation();
+                    link_connected.store(false, Ordering::SeqCst);
+                    live_char_id = None;
+                    expected_cached_char = None;
+                    events_tx
+                        .unbounded_send(BluetoothEvent::Device {
+                            id: device_id.clone(),
+                            event: DeviceEvent::Connected { connected: false },
+                        })
+                        .unwrap();
+                    tokio::time::timeout(Duration::from_millis(200), async {
+                        while handles[0].read().unwrap().generation() == gen_before {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect(
+                        "link-loss watcher must invalidate cache without polling Adapter::events()",
+                    );
+                }
+                Op::AutonomousReconnect => {
+                    link_connected.store(true, Ordering::SeqCst);
+                    live_char_id = Some(next_epoch_char(&mut bluez_epoch, &mut all_seen_chars));
+                    events_tx
+                        .unbounded_send(BluetoothEvent::Device {
+                            id: device_id.clone(),
+                            event: DeviceEvent::Connected { connected: true },
+                        })
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Invariant check after EVERY Op across both sibling handles AND a freshly retrieved
+            // third handle: exact match with expected_cached_char and ZERO stale-path resurrection.
+            let freshly_retrieved = state.discovered_services(&device_id);
+            for view in [&handles[0], &handles[1], &freshly_retrieved] {
+                match &expected_cached_char {
+                    Some(expected_cid) => {
+                        let guard = view.read().unwrap();
+                        let actual = get_characteristic(&guard.services, &service_uuid, &char_uuid)
+                            .unwrap_or_else(|e| {
+                                panic!("step {step}: expected cached characteristic {expected_cid:?}, got err: {e}")
+                            });
+                        assert_eq!(
+                            &actual.info.id, expected_cid,
+                            "step {step}: cached CharacteristicId must match latest valid epoch"
+                        );
+                        drop(guard);
+                        assert!(
+                            value_notification(value_event(expected_cid), &device_id, view)
+                                .is_some(),
+                            "step {step}: notification index must match expected epoch"
+                        );
+                    }
+                    None => {
+                        assert!(
+                            get_characteristic(
+                                &view.read().unwrap().services,
+                                &service_uuid,
+                                &char_uuid
+                            )
+                            .is_err(),
+                            "step {step}: cache must be empty with zero stale paths"
+                        );
+                    }
+                }
+                for seen in &all_seen_chars {
+                    if expected_cached_char.as_ref() != Some(seen) {
+                        assert_eq!(
+                            value_notification(value_event(seen), &device_id, view),
+                            None,
+                            "step {step}: stale path {seen:?} resurrected in notification index"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

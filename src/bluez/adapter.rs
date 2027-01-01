@@ -30,6 +30,15 @@ impl Adapter {
     }
 }
 
+/// BlueZ tracks discovery per D-Bus client and rejects `StartDiscovery` with
+/// `org.bluez.Error.InProgress` when this client is already scanning. The scan
+/// keeps running and bluez-async has already applied the new discovery filter
+/// by then, so a repeated `start_scan` has achieved what the caller asked for;
+/// treat it as success, matching the other backends.
+fn is_discovery_in_progress(error: &dbus::Error) -> bool {
+    error.name() == Some("org.bluez.Error.InProgress")
+}
+
 fn get_central_state(powered: bool) -> CentralState {
     match powered {
         true => CentralState::PoweredOn,
@@ -102,10 +111,14 @@ impl Central for Adapter {
             transport: Some(Transport::Le),
             ..Default::default()
         };
-        self.session
+        match self
+            .session
             .start_discovery_on_adapter_with_filter(&self.adapter, &filter)
-            .await?;
-        Ok(())
+            .await
+        {
+            Err(BluetoothError::DbusError(e)) if is_discovery_in_progress(&e) => Ok(()),
+            result => Ok(result?),
+        }
     }
 
     async fn stop_scan(&self) -> Result<()> {
@@ -266,5 +279,28 @@ async fn central_events(
             Some(vec![CentralEvent::StateUpdate(state)])
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_discovery_in_progress;
+
+    #[test]
+    fn in_progress_error_is_recognised() {
+        let error = dbus::Error::new_custom(
+            "org.bluez.Error.InProgress",
+            "Operation already in progress",
+        );
+        assert!(is_discovery_in_progress(&error));
+    }
+
+    #[test]
+    fn other_bluez_errors_are_not_recognised() {
+        let error =
+            dbus::Error::new_custom("org.bluez.Error.Failed", "Operation already in progress");
+        assert!(!is_discovery_in_progress(&error));
+        let error = dbus::Error::new_custom("org.bluez.Error.NotReady", "Not ready");
+        assert!(!is_discovery_in_progress(&error));
     }
 }

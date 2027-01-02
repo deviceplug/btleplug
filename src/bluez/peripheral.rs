@@ -272,16 +272,22 @@ impl api::Peripheral for Peripheral {
                         },
                     )
                     .into_values()
-                    .map(|characteristic| async move {
-                        let _permit = self.state.acquire_descriptor_lookup_permit().await;
-                        let descriptors = self
-                            .session
-                            .get_descriptors(&characteristic.id)
-                            .await?
-                            .into_iter()
-                            .map(|descriptor| (descriptor.uuid, descriptor))
-                            .collect();
-                        Ok::<_, Error>(CharacteristicInternal::new(characteristic, descriptors))
+                    .map(|characteristic| {
+                        let session = self.session.clone();
+                        let state = self.state.clone();
+                        let device = self.device.clone();
+                        async move {
+                            let characteristic_id = characteristic.id.clone();
+                            let descriptors = state
+                                .lookup_descriptors(&device, move || async move {
+                                    Ok(session.get_descriptors(&characteristic_id).await?)
+                                })
+                                .await?
+                                .into_iter()
+                                .map(|descriptor| (descriptor.uuid, descriptor))
+                                .collect();
+                            Ok::<_, Error>(CharacteristicInternal::new(characteristic, descriptors))
+                        }
                     }),
             )
             .buffer_unordered(MAX_CONCURRENT_DESCRIPTOR_LOOKUPS)
@@ -322,14 +328,20 @@ impl api::Peripheral for Peripheral {
         write_type: WriteType,
     ) -> Result<()> {
         let characteristic_info = self.characteristic_info(characteristic)?;
+        let session = self.session.clone();
+        let id = characteristic_info.id;
+        let data = data.to_vec();
         let options = WriteOptions {
             write_type: Some(write_type.into()),
             ..Default::default()
         };
-        Ok(self
-            .session
-            .write_characteristic_value_with_options(&characteristic_info.id, data, options)
-            .await?)
+        self.state
+            .run_gatt_op(&self.device, || async move {
+                Ok(session
+                    .write_characteristic_value_with_options(&id, data, options)
+                    .await?)
+            })
+            .await
     }
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
@@ -347,15 +359,27 @@ impl api::Peripheral for Peripheral {
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {
         let characteristic_info = self.characteristic_info(characteristic)?;
-        Ok(self.session.start_notify(&characteristic_info.id).await?)
+        let session = self.session.clone();
+        let id = characteristic_info.id;
+        self.state
+            .run_gatt_op(&self.device, || async move {
+                Ok(session.start_notify(&id).await?)
+            })
+            .await
     }
 
     async fn unsubscribe(&self, characteristic: &Characteristic) -> Result<()> {
         let characteristic_info = self.characteristic_info(characteristic)?;
-        match self.session.stop_notify(&characteristic_info.id).await {
-            Err(BluetoothError::DbusError(e)) if is_no_notify_session(&e) => Ok(()),
-            result => Ok(result?),
-        }
+        let session = self.session.clone();
+        let id = characteristic_info.id;
+        self.state
+            .run_gatt_op(&self.device, || async move {
+                match session.stop_notify(&id).await {
+                    Err(BluetoothError::DbusError(e)) if is_no_notify_session(&e) => Ok(()),
+                    result => Ok(result?),
+                }
+            })
+            .await
     }
 
     async fn notifications(&self) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>> {
@@ -374,10 +398,14 @@ impl api::Peripheral for Peripheral {
 
     async fn write_descriptor(&self, descriptor: &Descriptor, data: &[u8]) -> Result<()> {
         let descriptor_info = self.descriptor_info(descriptor)?;
-        Ok(self
-            .session
-            .write_descriptor_value(&descriptor_info.id, data)
-            .await?)
+        let session = self.session.clone();
+        let id = descriptor_info.id;
+        let data = data.to_vec();
+        self.state
+            .run_gatt_op(&self.device, || async move {
+                Ok(session.write_descriptor_value(&id, data).await?)
+            })
+            .await
     }
 
     async fn read_descriptor(&self, descriptor: &Descriptor) -> Result<Vec<u8>> {
